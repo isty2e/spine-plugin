@@ -812,7 +812,9 @@ test('host compaction preserves unarrived spawn cancel gate (both orders) and st
 
   // 2. Unarrived spawn birth cancels compaction even when Codex loads first.
   const sp = createHarness("spawn-gate-host");
-  sp.api.exec = () => new Promise(() => {}); // child stays in flight
+  sp.api.exec = (_command, _args, { signal }) => new Promise((resolve) => {
+    signal.addEventListener("abort", () => resolve({ stdout: "", stderr: "", code: 143, killed: true }), { once: true });
+  });
   sp.api.on("session_before_compact", () => ({
     compaction: { summary: "", firstKeptEntryId: "e1", tokensBefore: 10, details: {} },
   }));

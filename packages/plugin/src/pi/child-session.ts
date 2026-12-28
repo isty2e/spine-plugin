@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
@@ -54,27 +55,81 @@ function childSessionDir(scope: ChildSessionScope): string {
   return join(root, safeSegment(scope.parentSessionId));
 }
 
-/** The newest attempt's session file of a child, or null when none was saved. */
+interface ChildAttempt {
+  path: string;
+  attempt: number;
+}
+
+interface ChildWriter {
+  done: AbortSignal;
+  saved?: ChildAttempt;
+}
+
+// Reload can replace the entire module while an aborted pi.exec is still
+// writing. Share only in-flight writes across extension instances in this VM.
+const writerKey = Symbol.for("@spinejit/pi-spinejit/child-writers/v1");
+const writers = (globalThis as typeof globalThis & {
+  [writerKey]?: Map<string, ChildWriter>;
+})[writerKey] ??= new Map<string, ChildWriter>();
+
+export async function withChildWriter<T>(
+  scope: ChildSessionScope,
+  birth: ChildBirthRef,
+  attempt: number,
+  write: () => Promise<T>,
+): Promise<T> {
+  const key = childSessionPath(scope, birth);
+  if (writers.has(key)) throw new Error("Pi Spawn child session already has a writer");
+  const done = new AbortController();
+  const writer: ChildWriter = { done: done.signal };
+  writers.set(key, writer);
+  try {
+    const result = await write();
+    writer.saved = { path: childSessionPath(scope, birth, attempt), attempt };
+    return result;
+  } finally {
+    writers.delete(key);
+    done.abort();
+  }
+}
+
+/** Index one parent's attempts once for all outstanding births. */
+export async function childSessionAttempts(scope: ChildSessionScope): Promise<Map<string, ChildAttempt>> {
+  const dir = childSessionDir(scope);
+  const attempts = new Map<string, ChildAttempt>();
+  let names: string[];
+  try {
+    names = await readdir(dir);
+  } catch (cause) {
+    // The directory is made with the first child session of this parent.
+    if ((cause as NodeJS.ErrnoException).code === "ENOENT") return attempts;
+    throw cause;
+  }
+  for (const name of names) {
+    const match = /^(.+?)(?:\.attempt-(\d+))?\.jsonl$/.exec(name);
+    if (!match) continue;
+    const stem = match[1]!;
+    const attempt = Number(match[2] ?? 0);
+    if (attempt > (attempts.get(stem)?.attempt ?? -1)) {
+      attempts.set(stem, { path: join(dir, name), attempt });
+    }
+  }
+  return attempts;
+}
+
+/** Wait only in this birth's runner, never in the host's navigation or shutdown hook. */
 export async function latestChildSession(
   scope: ChildSessionScope,
   birth: ChildBirthRef,
-): Promise<{ path: string; attempt: number } | null> {
-  const stem = childSessionStem(birth).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const pattern = new RegExp(`^${stem}(?:\\.attempt-(\\d+))?\\.jsonl$`);
-  let names: string[];
-  try {
-    names = await readdir(childSessionDir(scope));
-  } catch (cause) {
-    // The directory is made with the first child session of this parent.
-    if ((cause as NodeJS.ErrnoException).code === "ENOENT") return null;
-    throw cause;
-  }
-  return names
-    .map((name) => ({ name, match: pattern.exec(name) }))
-    .filter((item) => item.match !== null)
-    .map((item) => ({ path: join(childSessionDir(scope), item.name), attempt: Number(item.match![1] ?? 0) }))
-    .sort((left, right) => left.attempt - right.attempt)
-    .at(-1) ?? null;
+  attempts = childSessionAttempts(scope),
+  signal?: AbortSignal,
+): Promise<ChildAttempt | null> {
+  const writer = writers.get(childSessionPath(scope, birth));
+  const latest = (await attempts).get(childSessionStem(birth));
+  if (writer && !writer.done.aborted) await once(writer.done, "abort", { signal });
+  // A new prefix may have been created after readdir took its snapshot.
+  const saved = writer?.saved;
+  return saved && (!latest || saved.attempt > latest.attempt) ? saved : latest ?? null;
 }
 
 /**

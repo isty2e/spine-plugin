@@ -14,6 +14,7 @@ import {
   latestChildSession,
   readChildSessionIdentity,
   readChildState,
+  withChildWriter,
   writeChildPrefixSession,
 } from "../dist/pi/child-session.js";
 import { arrivalMessage } from "../dist/pi/messages.js";
@@ -75,6 +76,26 @@ test("a child's latest session is its newest attempt", async () => {
   // A sibling whose id extends this one, or the same id born on another branch, is a different child.
   assert.equal(await latestChildSession(scope, { origin: "e7", producer: [0] }), null);
   assert.equal(await latestChildSession(scope, { origin: "e8", producer: [0, 1] }), null);
+});
+
+test("a reload sees a retry prefix completed after the directory scan", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-spine-retry-"));
+  const scope = { parentSessionId: "parent", parentSessionFile: join(root, "parent.jsonl") };
+  const birth = { origin: "entry", producer: [1, 2] };
+  const retry = childSessionPath(scope, birth, 1);
+  await writeChildPrefixSession({ cwd: root, destPath: childSessionPath(scope, birth), entries: [] });
+  const reloaded = await import("../dist/pi/child-session.js?reload");
+  const gate = Promise.withResolvers();
+  const writing = withChildWriter(scope, birth, 1, async () => {
+    await gate.promise;
+    return writeChildPrefixSession({ cwd: root, destPath: retry, entries: [] });
+  });
+  const attempts = reloaded.childSessionAttempts(scope);
+  const latest = reloaded.latestChildSession(scope, birth, attempts);
+  await attempts;
+  gate.resolve();
+  await writing;
+  assert.deepEqual(await latest, { path: retry, attempt: 1 });
 });
 
 const message = (id, value) => ({ type: "message", id, timestamp: "2026-11-04T12:00:00.000Z", message: value });

@@ -44,9 +44,11 @@ import { watchParent } from "./parent-watch.js";
 import type { SpawnArrival, SpawnTask, SpineProjection } from "@spinejit/spine-sdk";
 import {
   buildChildContinuation,
+  childSessionAttempts,
   childSessionPath,
   inspectChildSession,
   latestChildSession,
+  withChildWriter,
   readChildSessionIdentity,
   readChildState,
   writeChildPrefixSession,
@@ -603,7 +605,7 @@ function registerLifecycleHandlers(
       }
       const session = await rebuild(ctx);
       if (!session || session !== slot.current) return;
-      await recoverChildren(pi, ctx, session, getCompactionMode(), childInvocation);
+      await recoverChildren(pi, ctx, slot, session, getCompactionMode(), childInvocation);
       if (session === slot.current) renderSpineTree(ctx, slot, session);
     });
   }
@@ -811,13 +813,15 @@ function registerLifecycleHandlers(
     if (slot.mode !== "sdk") return;
     const boundary = { hook: "turn_end", stage: "finish_sampling" };
     await guardHook(pi, slot, ctx, boundary, async () => {
-      const commit = await (await requireSession(slot)).lifecycle.finishTurn({
+      const session = await requireSession(slot);
+      if (session !== slot.current) return;
+      const commit = await session.lifecycle.finishTurn({
         message: event.message as PiAgentMessage,
         aborted: ctx.signal?.aborted === true,
       });
-      if (commit === null || commit.type !== "committed") return;
+      if (session !== slot.current || commit === null || commit.type !== "committed") return;
       boundary.stage = "launch_children";
-      launchChildren(pi, ctx, slot, await requireSession(slot), commit.projection, getCompactionMode(), childInvocation);
+      launchChildren(pi, ctx, slot, session, commit.projection, getCompactionMode(), childInvocation);
       const commitInfo = {
         sessionId: ctx.sessionManager.getSessionId(),
         commit,
@@ -1292,6 +1296,7 @@ async function executePiChild(
   compactionMode: PiCompactionOwnership,
   childInvocation?: PiChildInvocationFactory,
 ): Promise<SpawnChildTerminal> {
+  child.signal.throwIfAborted();
   const producer = child.producer.join(".");
   const destPath = childSessionPath(scope, birth, child.attempt);
   let sessionId: string;
@@ -1299,13 +1304,13 @@ async function executePiChild(
   const assignment = spineChildAssignmentText(task, peers);
   if (child.mode === "initial" || child.mode === "retry") {
     if (prefix === null) throw new Error(`Pi Spawn child ${producer} has no birth context to start from`);
-    sessionId = await writeChildPrefixSession({
+    sessionId = await withChildWriter(scope, birth, child.attempt, () => writeChildPrefixSession({
       cwd: ctx.cwd,
       destPath,
       entries: prefix,
       birth: child.producer,
       ...(scope.parentSessionFile === undefined ? {} : { parentSession: scope.parentSessionFile }),
-    });
+    }));
     sessionIds.set(child.attempt, sessionId);
     prompt = assignment;
   } else {
@@ -1331,6 +1336,7 @@ async function executePiChild(
       };
     }
   }
+  child.signal.throwIfAborted();
   const activeExtensionPath = resolveActiveExtensionPath(pi);
   const defaultExtensionPath = activeExtensionPath ?? EXTENSION_MODULE_PATH;
   const invocation: PiChildInvocation = childInvocation === undefined
@@ -1344,6 +1350,7 @@ async function executePiChild(
       assignment,
       task,
     });
+  child.signal.throwIfAborted();
   if (typeof invocation.command !== "string" || invocation.command.length === 0) {
     throw new Error("Pi Spawn child invocation requires a command");
   }
@@ -1362,7 +1369,7 @@ async function executePiChild(
     ? [`--${CHILD_COMPACTION_FLAG}=host`]
     : [];
   const tools = pi.getActiveTools();
-  const result = await pi.exec(
+  const result = await withChildWriter(scope, birth, child.attempt, () => pi.exec(
     invocation.command,
     [
       ...invocationArgs,
@@ -1381,7 +1388,7 @@ async function executePiChild(
       prompt,
     ],
     { cwd: ctx.cwd, signal: child.signal },
-  );
+  ));
   const executionRef = `${producer}:attempt-${child.attempt}:${sessionId}`;
   // The child's own session is its result record, the same one recovery reads.
   const { open, terminal: end } = readChildState(destPath);
@@ -1494,8 +1501,8 @@ function launchChildren(
 }
 
 /**
- * After a restart no child of this session is running. Each child's newest
- * session is read as its first attempt, without running again: one that
+ * Register every outstanding birth before a new turn can launch it. Read its
+ * newest attempt once the previous branch's writer has stopped. One that
  * ended arrives as it ended, one that did not arrives aborted. Both failures
  * await a recovery decision, and without a UI are abandoned. An arrival read
  * from a child's record does not wake the parent; one from a child that ran
@@ -1504,6 +1511,7 @@ function launchChildren(
 async function recoverChildren(
   pi: ExtensionAPI,
   ctx: ExtensionContext,
+  slot: MutableSessionSlot,
   session: ActivePiSession,
   compactionMode: PiCompactionOwnership,
   childInvocation?: PiChildInvocationFactory,
@@ -1513,38 +1521,51 @@ async function recoverChildren(
   const scope = childScope(ctx);
   const refs = birthRefs(session.branch.read().sources, births);
   const recovery = spawnRecoveryPolicy(ctx, pi);
+  const attempts = childSessionAttempts(scope);
   for (const [index, birth] of births.entries()) {
     const ref = refs[index]!;
-    const latest = await latestChildSession(scope, ref);
-    const sessionIds = new Map<number, string>();
     let ran = false;
-    session.children.start(birth, (signal) => runSpawnChild({
-      producer: birth.producer,
-      task: birth.task,
-      signal,
-      ...(recovery === undefined ? {} : { recovery }),
-      executor: {
-        async execute(task, child) {
-          if (child.mode === "initial") {
-            const terminal: SpawnChildTerminal = (latest === null ? null : readChildState(latest.path).terminal) ??
-              { outcome: "aborted", diagnostic: "the parent session restarted before this child returned" };
-            // The birth prefix is not kept outside the child session, so a restarted child can only be continued.
-            return {
-              ...terminal,
-              recovery: latest === null
-                ? { continueable: false, retryable: false, reason: "no child session was saved" }
-                : { continueable: true, retryable: false },
-            };
-          }
-          // Continue is offered only for a saved session.
-          ran = true;
-          return executePiChild(pi, ctx, scope, ref, null, [], task, {
-            ...child,
-            attempt: latest!.attempt + child.attempt,
-          }, sessionIds, compactionMode, childInvocation);
+    session.children.start(birth, async (signal) => {
+      const latest = await latestChildSession(scope, ref, attempts, signal);
+      signal.throwIfAborted();
+      const sessionIds = new Map<number, string>();
+      return runSpawnChild({
+        producer: birth.producer,
+        task: birth.task,
+        signal,
+        ...(recovery === undefined ? {} : { recovery }),
+        executor: {
+          async execute(task, child) {
+            if (child.mode === "initial") {
+              const terminal: SpawnChildTerminal = (latest === null ? null : readChildState(latest.path).terminal) ??
+                { outcome: "aborted", diagnostic: "the parent session restarted before this child returned" };
+              // The birth prefix is not kept outside the child session, so a restarted child can only be continued.
+              return {
+                ...terminal,
+                recovery: latest === null
+                  ? { continueable: false, retryable: false, reason: "no child session was saved" }
+                  : { continueable: true, retryable: false },
+              };
+            }
+            // Continue is offered only for a saved session.
+            ran = true;
+            return executePiChild(pi, ctx, scope, ref, null, [], task, {
+              ...child,
+              attempt: latest!.attempt + child.attempt,
+            }, sessionIds, compactionMode, childInvocation);
+          },
         },
-      },
-    }), () => ran);
+      });
+    }, () => ran);
+  }
+  // Keep session initialization responsible for discovery errors, without
+  // waiting for recovery dialogs or continued children.
+  try {
+    await attempts;
+  } catch (cause) {
+    if (slot.current !== session) return;
+    session.children.dispose();
+    throw cause;
   }
 }
 
