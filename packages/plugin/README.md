@@ -12,8 +12,14 @@ against Pi 0.87.1 is tagged `pi-0.87-final`.
 
 ## Browsing the tree
 
-The tree above the input shows every step: `✓` finished, `◉` where the agent is.
-Run `/spine-tree` to browse it, or `/spine-tree 1.2` to open node 1.2's memory.
+In this fork, the live tree above the input is hidden by default. Use
+`/spine-tree toggle` to show or hide it. Pi remembers the setting across
+branches and restarts of the same session. New sessions, including forks,
+start with the tree hidden.
+
+Run `/spine-tree` to browse the tree without changing that setting, or
+`/spine-tree 1.2` to open node 1.2's memory. `✓` marks a finished step and
+`◉` marks the current step.
 
 - Up/down select a node; left/right collapse or expand; Enter reads its memory.
 - In memory, up/down scroll and PageUp/PageDown turn pages. Tab switches between
@@ -213,6 +219,19 @@ Constraints in `"host"` mode:
   `preparation` object through the hook chain and into built-in `compact()`.
 - Host-compacted sessions cannot be reopened in default `"spine"` mode;
   reopening requires `compaction: "host"`.
+
+### Switching Spine on and off in this fork
+
+With `compaction: "host"` or a custom compactor such as the Codex V2 example
+below, run `/spine` to check the current branch. Use `/spine off` while Pi is
+idle and all spawned children have returned. Pi then uses its own context and
+compaction path without the Spine tools, instructions or tree. Earlier tool
+output that Spine folded may be visible to the model again.
+
+`/spine on` rebuilds the tree from the branch, including any checkpoint Pi
+created while Spine was off. Pi remembers the switch on that branch across
+restarts. The default Spine-owned compactor and Spawn children do not support
+switching.
 
 ### Your own compaction (experimental)
 

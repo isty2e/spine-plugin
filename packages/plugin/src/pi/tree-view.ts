@@ -36,6 +36,16 @@ type DisplaySession = {
 /** Owns one Pi widget. All callbacks into optional views stop at this UI boundary. */
 export class SpineTreeDisplay {
   private current: DisplaySession | null = null;
+  private showLiveTree = false;
+
+  get visible(): boolean {
+    return this.showLiveTree;
+  }
+
+  set visible(visible: boolean) {
+    this.showLiveTree = visible;
+    if (this.current !== null) this.redraw(this.current);
+  }
 
   publish(ctx: ExtensionContext, generation: number, projection: SpineProjection): void {
     if (ctx.mode !== "tui") return;
@@ -149,6 +159,7 @@ export class SpineTreeDisplay {
         this.end(current, "render-error");
       }
     }
+    if (!this.visible) return [];
     try {
       return prettySpineTreeHasTasks(current.projection)
         ? clampLines([...formatThemedPrettySpineTree(current.projection, theme, { compactedHint: COMPACTED_HINT }), ""]

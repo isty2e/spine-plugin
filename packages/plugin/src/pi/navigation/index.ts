@@ -1,4 +1,4 @@
-import { getMarkdownTheme, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { getMarkdownTheme, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
   SPINE_TREE_VIEW_REQUEST,
   type SpineTreeViewConnection,
@@ -10,10 +10,10 @@ import { SpineTreeBrowser } from "./browser.js";
 import { createNavigationData } from "./data.js";
 
 /** `/spine-tree`: browses the tree the core offers; owns no tools, runtime, context hooks, or widget. */
-export function registerSpineTreeNavigation(pi: ExtensionAPI): void {
+export function registerSpineTreeNavigation(pi: ExtensionAPI, toggle: (ctx: ExtensionContext) => boolean): void {
   let active = false;
   pi.registerCommand("spine-tree", {
-    description: "Navigate the bottom Spine tree and read memory",
+    description: "Browse the Spine tree, read node memory by ID, or toggle the live display",
     handler: async (args, ctx) => {
       if (ctx.mode !== "tui") {
         if (ctx.hasUI) ctx.ui.notify("Spine tree navigation requires Pi interactive mode.", "info");
@@ -26,6 +26,10 @@ export function registerSpineTreeNavigation(pi: ExtensionAPI): void {
       let lease: SpineTreeViewLease | undefined;
       active = true;
       try {
+        if (args.trim() === "toggle") {
+          ctx.ui.notify(toggle(ctx) ? "Live Spine tree enabled" : "Live Spine tree hidden", "info");
+          return;
+        }
         const offers: SpineTreeViewConnection[] = [];
         const sessionId = ctx.sessionManager.getSessionId();
         const request: SpineTreeViewRequest = {

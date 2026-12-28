@@ -82,8 +82,8 @@ import {
   PI_COMPACT_ENTRY_TYPE,
   type PiCompactionOwnership,
 } from "./protocol.js";
+import { planPiBranch } from "./branch.js";
 import {
-  buildPiReplayPlan,
   recoverPiSession,
   type PiBranchEntry,
   type PiReplaySource,
@@ -233,7 +233,7 @@ interface ActivePiSession {
 }
 
 interface MutableSessionSlot {
-  mode: PiSpineMode | undefined;
+  mode: PiSpineMode | "off" | undefined;
   current: ActivePiSession | null;
   initialization: Promise<ActivePiSession> | null;
   generation: number;
@@ -318,7 +318,8 @@ function activatePiExtension(
     treeDisplay: new SpineTreeDisplay(),
     samplingPrefix: null,
   };
-  registerSpineTools(pi, slot, configToml);
+  const expose = (exposure: "direct" | "hidden") => registerSpineTools(pi, slot, configToml, exposure);
+  expose("direct");
   const modes = new Map<string, PiSpineMode>();
   pi.on("session_start", (_event, ctx) => {
     const sessionId = ctx.sessionManager.getSessionId();
@@ -328,11 +329,8 @@ function activatePiExtension(
     slot.mode = undefined;
     if (mode === "st") {
       // Inactive alone is insufficient: codemode/deferred tools remain callable.
-      registerSpineTools(pi, slot, configToml, "hidden");
-      slot.generation += 1;
-      disposeCurrent(slot);
-      slot.initialization = null;
-      slot.treeDisplay.reset();
+      expose("hidden");
+      releaseSession(slot);
     } else {
       const compactionMode = getCompactionMode();
       if (compactionMode === "spine") {
@@ -342,26 +340,23 @@ function activatePiExtension(
           throw new Error(`Pi compaction plugin conflict: @spinejit/pi-spinejit cannot load with ${claim.owner}. Enable only one compaction plugin.`);
         }
       }
-      if (previousMode === "st") registerSpineTools(pi, slot, configToml);
+      if (previousMode === "st") expose("direct");
     }
-    slot.mode = mode;
+    slot.mode = mode === "sdk" && previousMode === "off" ? "off" : mode;
   });
   pi.events.on(SPINE_TREE_VIEW_REQUEST, (request) => {
     if (slot.mode !== "sdk" || slot.current === null || slot.fault !== null) return;
     slot.treeDisplay.offer(request, slot.generation, slot.current.latestContext.projection);
   });
-  registerSpineTreeNavigation(pi);
   registerLifecycleHandlers(
     pi,
     slot,
     runtimeFactory,
     getCompactionMode,
-    options.onSessionReady,
-    options.onSamplingCommitPublication,
-    options.onSamplingCommit,
+    options,
+    expose,
     compactor,
     publishCommitted,
-    options.childInvocation,
   );
   pi.events.on(compactionOwnerEvent, (query) => {
     if (slot.mode === "sdk" && getCompactionMode() === "spine") {
@@ -374,7 +369,7 @@ function registerSpineTools(
   pi: ExtensionAPI,
   slot: MutableSessionSlot,
   configToml: string,
-  exposure: "direct" | "hidden" = "direct",
+  exposure: "direct" | "hidden",
 ): void {
   for (const tool of loadCanonicalSpineTools(configToml)) {
     const name = tool.name;
@@ -498,22 +493,187 @@ function loadCanonicalSpineTools(configToml: string): Array<{
   }
 }
 
+const SWITCH_ENTRY = "spine.switch.v1";
+const TREE_VISIBILITY_ENTRY = "spine.tree-visibility.v1";
+
+function sessionTreeVisible(ctx: ExtensionContext): boolean {
+  // Branches share the preference. Forks copy entries but get a new session ID.
+  const sessionId = ctx.sessionManager.getSessionId();
+  const entries = ctx.sessionManager.getEntries();
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i]!;
+    if (entry.type !== "custom" || entry.customType !== TREE_VISIBILITY_ENTRY) continue;
+    const data = entry.data;
+    if (isRecord(data) && data.sessionId === sessionId && typeof data.visible === "boolean") return data.visible;
+  }
+  return false;
+}
+
+function branchSwitch(branch: readonly SessionEntry[]) {
+  let newerPrompt = false;
+  for (let i = branch.length - 1; i >= 0; i--) {
+    const entry = branch[i]!;
+    if (entry.type === "message" && isPiHostSystemMessage(entry.message)) newerPrompt = true;
+    if (entry.type !== "custom" || entry.customType !== SWITCH_ENTRY) continue;
+    const data = entry.data;
+    if (isRecord(data) && typeof data.enabled === "boolean" && Array.isArray(data.tools)) {
+      return { enabled: data.enabled, tools: data.tools.filter(isSpineToolName), newerPrompt };
+    }
+  }
+  return undefined;
+}
+
+function releaseSession(slot: MutableSessionSlot): void {
+  slot.generation += 1;
+  slot.pendingSpineCompaction = null;
+  slot.compactionAbortCleanup?.();
+  slot.compactionAbortCleanup = null;
+  slot.samplingPrefix = null;
+  disposeCurrent(slot);
+  slot.initialization = null;
+  slot.treeDisplay.reset();
+}
+
 function registerLifecycleHandlers(
   pi: ExtensionAPI,
   slot: MutableSessionSlot,
   runtimeFactory: PiExtensionRuntimeFactory,
   getCompactionMode: () => PiCompactionOwnership,
-  onSessionReady?: CreatePiExtensionOptions["onSessionReady"],
-  onSamplingCommitPublication?: CreatePiExtensionOptions["onSamplingCommitPublication"],
-  onSamplingCommit?: CreatePiExtensionOptions["onSamplingCommit"],
+  options: CreatePiExtensionOptions,
+  expose: (exposure: "direct" | "hidden") => void,
   compactor?: Compactor,
   publishCommitted?: (record: PostCommitRecord) => Promise<void>,
-  childInvocation?: PiChildInvocationFactory,
 ): void {
+  const { onSessionReady, onSamplingCommitPublication, onSamplingCommit, childInvocation } = options;
   let childMode = false;
   let stopParentWatch: (() => void) | null = null;
+  let compacting = false;
+
+  registerSpineTreeNavigation(pi, ctx => {
+    if (slot.mode !== "sdk" && slot.mode !== "off") throw new Error("This session does not control Spine.");
+    // Appending an entry changes the branch tip that compaction is committing.
+    if (compacting) throw new Error("Wait for compaction to finish before toggling the tree.");
+    const visible = !slot.treeDisplay.visible;
+    pi.appendEntry(TREE_VISIBILITY_ENTRY, { sessionId: ctx.sessionManager.getSessionId(), visible });
+    slot.treeDisplay.visible = visible;
+    return visible;
+  });
+
+  const switchable = options.compaction === "host" || compactor !== undefined;
+  const activeSpineTools = () => pi.getActiveTools().filter(isSpineToolName);
+  function setSpineTools(names: readonly SpineToolName[]): void {
+    pi.setActiveTools([...pi.getActiveTools().filter(name => !isSpineToolName(name)), ...names]);
+  }
+
+  function disable(): void {
+    slot.mode = "off";
+    expose("hidden");
+    releaseSession(slot);
+  }
+
+  function rebuild(ctx: ExtensionContext) {
+    return beginSessionInitialization(slot, () =>
+      initializeSession(pi, slot, ctx, runtimeFactory, getCompactionMode(), onSessionReady));
+  }
+
+  async function restoreBranch(ctx: ExtensionContext, hook: "session_start" | "session_tree"): Promise<void> {
+    if (slot.mode !== "sdk" && slot.mode !== "off") return;
+    await guardHook(pi, slot, ctx, { hook, stage: "initialize_session" }, async () => {
+      if (switchable && !childMode) {
+        const branch = ctx.sessionManager.getBranch();
+        const saved = branchSwitch(branch);
+        if (saved?.enabled === false) {
+          if (slot.mode === "off") releaseSession(slot);
+          else disable();
+          return;
+        }
+        const hidden = slot.mode === "off";
+        if (hidden) expose("direct");
+        slot.mode = "sdk";
+        // Pi records tool changes with the next prompt, not when the command runs.
+        if (saved && !saved.newerPrompt) {
+          setSpineTools(saved.tools);
+        } else if (hidden || saved) {
+          const recorded = currentPiToolDeclarations(branch).map(tool => tool.name).filter(isSpineToolName);
+          if (recorded.length) setSpineTools(activeSpineTools().filter(name => recorded.includes(name)));
+        }
+      }
+      const session = await rebuild(ctx);
+      if (!session || session !== slot.current) return;
+      await recoverChildren(pi, ctx, session, getCompactionMode(), childInvocation);
+      if (session === slot.current) renderSpineTree(ctx, slot, session);
+    });
+  }
+
+  if (switchable) pi.registerCommand("spine", {
+    description: "Show Spine status or turn it on or off for this branch",
+    async handler(args, ctx) {
+      if (childMode || (slot.mode !== "sdk" && slot.mode !== "off")) {
+        ctx.ui.notify("This session does not control Spine.", "warning");
+        return;
+      }
+      const action = args.trim();
+      const status = () => ctx.ui.notify(slot.mode === "off" ? "Spine is off."
+        : slot.fault ? "Spine is faulted."
+        : activeSpineTools().length ? "Spine is on." : "Spine is on, but its tools are inactive.", "info");
+      if (!action || action === "status") return status();
+      if (action !== "on" && action !== "off") {
+        ctx.ui.notify("Usage: /spine [on|off|status]", "warning");
+        return;
+      }
+      const busy = () => !ctx.isIdle() || ctx.hasPendingMessages?.()
+        || slot.initialization !== null || slot.pendingSpineCompaction !== null;
+      if (busy()) {
+        ctx.ui.notify("Wait for Pi to finish before switching Spine.", "warning");
+        return;
+      }
+      if (action === "off") {
+        if (slot.mode === "off") return status();
+        const pending = slot.current && unarrivedBirths(slot.current.latestContext.projection);
+        if (pending?.length) {
+          ctx.ui.notify("Waiting for spawned children " + formatBirths(pending) + " before switching Spine off.", "warning");
+          return;
+        }
+        pi.appendEntry(SWITCH_ENTRY, { enabled: false, tools: activeSpineTools() });
+        disable();
+        return status();
+      }
+
+      const resuming = slot.mode === "off";
+      if (!resuming && (slot.fault !== null || activeSpineTools().length)) return status();
+      const branch = ctx.sessionManager.getBranch();
+      const saved = branchSwitch(branch);
+      const leaf = branch.at(-1)?.id;
+      try {
+        if (resuming) {
+          const session = await rebuild(ctx);
+          if (!session || session !== slot.current) return;
+          if (busy() || ctx.sessionManager.getBranch().at(-1)?.id !== leaf) {
+            throw new Error("The session changed. Try again when Pi is idle.");
+          }
+          expose("direct");
+        }
+        setSpineTools(saved?.tools.length ? saved.tools : PI_SPINE_TOOL_NAMES);
+        const tools = activeSpineTools();
+        if (!tools.length) throw new Error("No Spine tools are available.");
+        pi.appendEntry(SWITCH_ENTRY, { enabled: true, tools });
+      } catch (cause) {
+        if (resuming) disable();
+        else setSpineTools([]);
+        const message = resuming ? "Spine remains off: " : "Spine tools remain inactive: ";
+        ctx.ui.notify(message + (cause instanceof Error ? cause.message : String(cause)), "error");
+        return;
+      }
+      slot.mode = "sdk";
+      if (slot.current) renderSpineTree(ctx, slot, slot.current);
+      status();
+    },
+  });
+
   pi.on("session_start", async (_event, ctx) => {
-    if (slot.mode !== "sdk") return;
+    if (slot.mode !== "sdk" && slot.mode !== "off") return;
+    compacting = false;
+    if (ctx.mode === "tui") slot.treeDisplay.visible = sessionTreeVisible(ctx);
     childMode = pi.getFlag(CHILD_FLAG) === true;
     if (childMode) {
       // Only a parent that declared its PID can be outlived; a child started by
@@ -527,54 +687,18 @@ function registerLifecycleHandlers(
         });
       }
     }
-    await guardHook(pi, slot, ctx, { hook: "session_start", stage: "initialize_session" }, async () => {
-      slot.fault = null;
-      slot.notified = false;
-      slot.pendingSpineCompaction = null;
-      slot.compactionAbortCleanup?.();
-      slot.compactionAbortCleanup = null;
-      slot.samplingPrefix = null;
-      const compactionMode = getCompactionMode();
-      await beginSessionInitialization(slot, () => initializeSession(pi, slot, ctx, runtimeFactory, compactionMode, onSessionReady));
-      if (slot.mode !== "sdk") return;
-      const session = await requireSession(slot);
-      await recoverChildren(pi, ctx, session, compactionMode, childInvocation);
-      renderSpineTree(ctx, slot, session);
-    });
+    await restoreBranch(ctx, "session_start");
   });
-  pi.on("session_tree", async (_event, ctx) => {
-    if (slot.mode !== "sdk") return;
-    await guardHook(pi, slot, ctx, { hook: "session_tree", stage: "initialize_session" }, async () => {
-      slot.fault = null;
-      slot.notified = false;
-      slot.pendingSpineCompaction = null;
-      slot.compactionAbortCleanup?.();
-      slot.compactionAbortCleanup = null;
-      slot.samplingPrefix = null;
-      const compactionMode = getCompactionMode();
-      await beginSessionInitialization(slot, () => initializeSession(pi, slot, ctx, runtimeFactory, compactionMode, onSessionReady));
-      if (slot.mode !== "sdk") return;
-      const session = await requireSession(slot);
-      await recoverChildren(pi, ctx, session, compactionMode, childInvocation);
-      renderSpineTree(ctx, slot, session);
-    });
-  });
+  pi.on("session_tree", (_event, ctx) => restoreBranch(ctx, "session_tree"));
   pi.on("session_shutdown", (_event, ctx) => {
     stopParentWatch?.();
     stopParentWatch = null;
-    if (slot.mode !== "sdk") return;
+    if (slot.mode !== "sdk" && slot.mode !== "off") return;
     // Direct/RPC reload may run while a context handler is suspended. Cancel
     // while its host ctx is still active; after invalidation ctx.abort throws.
-    if (!ctx.isIdle()) ctx.abort();
+    if (slot.mode === "sdk" && !ctx.isIdle()) ctx.abort();
     slot.fault = abortError("Pi Spine session shut down");
-    slot.generation += 1;
-    slot.pendingSpineCompaction = null;
-    slot.compactionAbortCleanup?.();
-    slot.compactionAbortCleanup = null;
-    slot.samplingPrefix = null;
-    disposeCurrent(slot);
-    slot.initialization = null;
-    slot.treeDisplay.reset();
+    releaseSession(slot);
   });
   pi.on("message_end", async (event, ctx) => {
     if (slot.mode !== "sdk") return;
@@ -638,7 +762,7 @@ function registerLifecycleHandlers(
     const session = await requireSession(slot);
     await observePersistedPiSources(session, ctx, getCompactionMode());
     const options = event.systemPromptOptions;
-    if (options === undefined) return;
+    if (options === undefined || (switchable && !activeSpineTools().length)) return;
     // An earlier handler that returned { systemPrompt } makes Pi send that text
     // as the whole prompt and ignore appendSystemPrompt, so extend it instead.
     if (options.forceSystemPrompt !== undefined) {
@@ -749,6 +873,7 @@ function registerLifecycleHandlers(
       event: SessionBeforeCompactEvent,
       ctx: ExtensionContext,
     ): Promise<{ cancel?: boolean; compaction?: CompactionResult } | undefined> => {
+    compacting = true;
     if (slot.mode !== "sdk") return;
     let session: ActivePiSession;
     try {
@@ -831,7 +956,9 @@ function registerLifecycleHandlers(
       return { cancel: true };
     }
   });
+  pi.on("session_compact_failed", () => { compacting = false; });
   pi.on("session_compact", async (event: SessionCompactEvent, ctx: ExtensionContext) => {
+    compacting = false;
     if (slot.mode !== "sdk") return;
     const compactionMode = getCompactionMode();
     if (compactionMode === "host") {
@@ -1027,26 +1154,6 @@ async function observePersistedPiSources(
   compactionMode: PiCompactionOwnership,
 ): Promise<void> {
   await observePiBranchSources(session, ctx.sessionManager.getSessionId(), ctx.sessionManager.getBranch(), compactionMode);
-}
-
-function planPiBranch(
-  currentSessionId: string,
-  branch: readonly PiBranchEntry[],
-  compactionMode: PiCompactionOwnership,
-) {
-  return buildPiReplayPlan({
-    currentSessionId,
-    branch,
-    messagesForEntry: (entry) =>
-      sessionEntryToContextMessages(entry as SessionEntry) as PiAgentMessage[],
-    projectSession: (entries) => ({
-      entries: buildSessionProjection(entries as SessionEntry[]).entries.map((entry) => ({
-        sourceEntry: entry.sourceEntry,
-        messages: entry.messages as PiAgentMessage[],
-      })),
-    }),
-    compactionMode,
-  });
 }
 
 async function observePiBranchSources(
@@ -1513,11 +1620,11 @@ async function requireSession(slot: MutableSessionSlot): Promise<ActivePiSession
 async function beginSessionInitialization(
   slot: MutableSessionSlot,
   initialize: () => Promise<ActivePiSession>,
-): Promise<void> {
-  const generation = slot.generation + 1;
-  slot.generation = generation;
-  slot.treeDisplay.reset();
-  disposeCurrent(slot);
+): Promise<ActivePiSession | undefined> {
+  releaseSession(slot);
+  const generation = slot.generation;
+  slot.fault = null;
+  slot.notified = false;
   const pending = initialize();
   slot.initialization = pending;
   try {
@@ -1528,6 +1635,7 @@ async function beginSessionInitialization(
     }
     slot.current = session;
     slot.initialization = null;
+    return session;
   } catch (cause) {
     if (slot.generation !== generation) return;
     slot.initialization = null;

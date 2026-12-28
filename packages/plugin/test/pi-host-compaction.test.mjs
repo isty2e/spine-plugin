@@ -53,6 +53,8 @@ function createHarness(sessionId = "host-compact-session") {
   const entries = [];
   const notifications = [];
   const tools = new Map();
+  const commands = new Map();
+  let active = [];
   let seq = 0;
   let aborts = 0;
 
@@ -87,11 +89,15 @@ function createHarness(sessionId = "host-compact-session") {
     },
     registerFlag() {},
     getFlag() { return false; },
-    registerCommand() {},
-    registerTool(tool) { tools.set(tool.name, tool); },
+    registerCommand(name, command) { commands.set(name, command); },
+    registerTool(tool) {
+      tools.set(tool.name, tool);
+      active = active.filter(name => name !== tool.name);
+      if (tool.exposure === "direct") active.push(tool.name);
+    },
     getThinkingLevel() { return "low"; },
-    getActiveTools() { return [...tools.keys()]; },
-    setActiveTools() {},
+    getActiveTools() { return active; },
+    setActiveTools(names) { active = [...names]; },
     sendMessage() {},
     on(name, fn) {
       const list = handlers.get(name) ?? [];
@@ -234,6 +240,7 @@ function createHarness(sessionId = "host-compact-session") {
     notifications,
     tools,
     emit,
+    spine: args => commands.get("spine").handler(args, ctx),
     emitContext,
     recordMessageEnd,
     runTurn,
@@ -289,6 +296,104 @@ function unaccessedDetailsProxy(label = "opaque-details") {
     },
   });
 }
+
+test("/spine off bypasses folding, tool calls and prompt injection; on replays the branch", async () => {
+  const h = createHarness();
+  createPiExtension({ compaction: "host" })(h.api);
+  await h.emit("session_start");
+  const selected = ["read", "spine_open", "spine_close", "spine_next"];
+  h.api.setActiveTools(selected);
+  await populateFoldedConversation(h);
+  const before = h.branch.length;
+  h.ctx.isIdle = () => false;
+  await h.spine("off");
+  assert.equal(h.branch.length, before);
+  assert.deepEqual(h.api.getActiveTools(), selected);
+  h.ctx.isIdle = () => true;
+  await h.spine("off");
+  assert.deepEqual(h.api.getActiveTools(), ["read"]);
+  for (const tool of h.tools.values()) assert.equal(tool.exposure, "hidden");
+  const paused = h.entries.length;
+  const prompt = { appendSystemPrompt: "original" };
+  await h.emit("before_agent_start", { systemPromptOptions: prompt });
+  assert.equal(prompt.appendSystemPrompt, "original");
+  await h.recordMessageEnd(user("plain Pi question"));
+  const raw = await h.runTurn([], "plain Pi reply");
+  assert.match(JSON.stringify(raw), /RAW_CLOSED_SUBTREE_NOISE/);
+  assert.equal(h.entries.length, paused);
+  const offBranch = h.branch.slice();
+
+  await h.spine("on");
+  assert.deepEqual(h.api.getActiveTools(), selected);
+  h.api.setActiveTools(["read", "spine_spawn"]);
+  await h.emit("session_start", { reason: "reload" });
+  assert.deepEqual(h.api.getActiveTools(), selected);
+  await h.emit("before_agent_start", { systemPromptOptions: prompt });
+  assert.match(prompt.appendSystemPrompt, /spine_open/);
+  await h.recordMessageEnd(user("continue with Spine"));
+  const folded = JSON.stringify(await h.runTurn([], "done"));
+  assert.doesNotMatch(folded, /RAW_CLOSED_SUBTREE_NOISE/);
+  assert.match(folded, /DISTILLED_FACT/);
+  assert.match(folded, /plain Pi reply/);
+
+  h.branch.splice(0, h.branch.length, ...offBranch);
+  await h.emit("session_tree");
+  assert.deepEqual(h.api.getActiveTools(), ["read"]);
+  h.branch.length = before;
+  await h.emit("session_tree");
+  assert.ok(h.api.getActiveTools().includes("spine_open"));
+  assert.equal(h.aborts, 0);
+  await h.emit("session_shutdown");
+});
+
+test("/spine on repairs an inactive tool list even if Pi reloads before the next prompt", async () => {
+  const h = createHarness();
+  createPiExtension({ compaction: "host" })(h.api);
+  h.api.setActiveTools(["read"]);
+  await h.emit("session_start");
+  const prompt = { appendSystemPrompt: "original" };
+  await h.emit("before_agent_start", { systemPromptOptions: prompt });
+  assert.equal(prompt.appendSystemPrompt, "original");
+  await h.spine("on");
+  h.api.setActiveTools(["read"]);
+  await h.emit("session_start", { reason: "reload" });
+  assert.ok(h.api.getActiveTools().includes("spine_open"));
+  assert.ok(h.api.getActiveTools().includes("read"));
+  await h.emit("session_shutdown");
+});
+
+test("an off branch reopens without a runtime and can adopt a host checkpoint even after a failed on", async () => {
+  const h = createHarness();
+  let available = true;
+  createPiExtension({
+    compaction() { assert.fail("disabled Spine intercepted compaction"); },
+    onSessionReady() { if (!available) throw new Error("runtime unavailable"); },
+  })(h.api);
+  await h.emit("session_start");
+  await h.recordMessageEnd(user("old history"));
+  await h.runTurn([], "old reply");
+  await h.spine("off");
+  available = false;
+  await h.emit("session_start", { reason: "reload" });
+  assert.equal(await h.emit("session_before_compact"), undefined);
+  const compactionEntry = h.appendCompaction({ summary: "host checkpoint", tokensBefore: 500, fromHook: true });
+  await h.emit("session_compact", { compactionEntry });
+  const end = h.branch.length;
+  await h.spine("on");
+  assert.equal(h.notifications.at(-1)[1], "error");
+  assert.equal(h.branch.length, end);
+  assert.deepEqual(h.api.getActiveTools(), []);
+  assert.deepEqual(await h.emit("context", { messages: [] }), {});
+  available = true;
+  await h.spine("on");
+  assert.ok(h.api.getActiveTools().includes("spine_open"));
+  await h.recordMessageEnd(user("new question"));
+  const sent = await h.runTurn([], "new reply");
+  assert.equal(sent[0].summary, "host checkpoint");
+  assert.doesNotMatch(JSON.stringify(sent), /old history/);
+  assert.equal(h.aborts, 0);
+  await h.emit("session_shutdown");
+});
 
 test('compaction: "host" does not claim pi:compaction-owner:v1 and coexists with another owner', async () => {
   const h = createHarness("coexist-session");
@@ -688,6 +793,10 @@ test('host compaction preserves unarrived spawn cancel gate (both orders) and st
     name: "spine_spawn",
     input: { tasks: [{ summary: "bg-a", prompt: "work a" }, { summary: "bg-b", prompt: "work b" }] },
   }]);
+  const before = sp.branch.length;
+  await sp.spine("off");
+  assert.equal(sp.branch.length, before);
+  assert.match(sp.notifications.at(-1)[0], /spawned children/);
   const res = await sp.emit("session_before_compact", {
     type: "session_before_compact",
     preparation: {
@@ -906,6 +1015,38 @@ test('host-mode crash-window replacement projection matches Pi buildSessionProje
   }));
 
   assert.deepEqual(crashVisible, liveVisible);
+});
+
+test("a native checkpoint supersedes an oversized Pi history without renumbering later turns", async (t) => {
+  const h = createHarness();
+  await h.recordMessageEnd(user("first"));
+  for (let i = 0; i < 2100; i++) {
+    const id = "read-" + i;
+    await h.recordMessageEnd(assistant([{ type: "toolCall", id, name: "read", arguments: {} }], "toolUse"));
+    await h.recordMessageEnd(toolResult(id, "read", "old result"));
+  }
+  const kept = await h.recordMessageEnd(user("kept"));
+  h.appendCompaction({ summary: "checkpoint", firstKeptEntryId: kept.id, tokensBefore: 90000 });
+
+  createPiExtension({ compaction: "host" })(h.api);
+  t.after(() => h.emit("session_shutdown"));
+  await h.emit("session_start");
+  assert.equal(h.aborts, 0);
+  await h.recordMessageEnd(user("next"));
+  const sent = await h.runTurn([], "done");
+  assert.deepEqual(sent.map(m => m.summary ?? m.content), ["checkpoint", "kept", "[U3]\nnext"]);
+  assert.equal(h.aborts, 0);
+
+  const resumed = createHarness();
+  resumed.branch.push(...h.branch);
+  createPiExtension({ compaction: "host" })(resumed.api);
+  t.after(() => resumed.emit("session_shutdown"));
+  await resumed.emit("session_start");
+  assert.equal(resumed.aborts, 0);
+  const restored = await resumed.emitContext();
+  assert.deepEqual(restored.slice(0, sent.length), sent);
+  assert.equal(restored.at(-1).content[0].text, "done");
+  assert.equal(resumed.aborts, 0);
 });
 
 test('adopted native-compaction branch replays via Pi buildSessionProjection in host mode and faults with hint in default spine mode', async () => {

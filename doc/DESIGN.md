@@ -142,10 +142,13 @@ branch, rather than copying child memories. Keep facts that would otherwise
 leave with the branch's raw history. Node IDs can identify visible memory but
 are not a history-retrieval API.
 
-In interactive Pi TUI mode it renders a folded SpineCodex-style pretty tree as an
-`aboveEditor` widget keyed by `spine-tree`, with one blank row below the tree
-to separate it from the input border, refreshed only when the display
-signature changes. A running Spawn child shows `◐` in the tree until its result arrives.
+In interactive Pi TUI mode the core registers an `aboveEditor` widget keyed
+by `spine-tree`. In this fork, the live tree starts hidden. `/spine-tree toggle`
+records the choice as a Pi custom entry. On startup the extension reads the
+last choice for the current session ID across all branches, so a fork ignores
+entries copied from its parent. The folded tree leaves a blank row above the
+input border. Projection updates trigger a redraw only when the display signature
+changes. A running Spawn child shows `◐` until its result arrives.
 `/spine-tree [node-id]` navigates this same bottom tree and reads node memory
 above it (`packages/plugin/src/pi/navigation/`; until 2026-10-29 the separate
 `@spinejit/spinetree-navigation` package, archived in
@@ -156,9 +159,10 @@ path and children expanded, as the bottom tree shows them.
 The core is the sole widget owner. Navigation requests a copied read-only
 snapshot through the versioned `spinejit:tree-view:v1` Pi event when the command
 runs and temporarily contributes a bounded view. View failures
-stay inside the UI error boundary. Background publications update the default
-tree while the browser holds its snapshot; releasing the view displays the latest
-tree. This is an in-process extension contract, not a security sandbox.
+stay inside the UI error boundary. Background publications update the live tree
+while the browser holds its snapshot. Closing the browser restores the latest
+tree if enabled, or hides it again. This is an in-process extension contract,
+not a security sandbox.
 
 Core-plan freshness skips repeated WASM previews when no source or sampling
 state has changed. It does not cache the current Pi message view. Ordinary

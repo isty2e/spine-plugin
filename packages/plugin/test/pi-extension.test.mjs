@@ -119,6 +119,7 @@ function extensionContext(sessionId = "pi-session", options = {}) {
       sessionManager: {
         getSessionId: () => sessionId,
         getBranch: () => options.branch ?? [],
+        getEntries: () => options.entries ?? options.branch ?? [],
         getHeader: () => options.header ?? null,
         getSessionFile: () => options.sessionFile,
       },
@@ -1517,18 +1518,19 @@ test("WASM-backed extension completes one Pi Open sampling transaction", async (
   const widget = ctx.widgets.at(-1);
   assert.equal(widget[0], "spine-tree");
   assert.deepEqual(widget[2], { placement: "aboveEditor" });
-  const tree = widgetLines(widget).join("\n");
-  assert.match(tree, /Spine Tree/);
-  assert.match(tree, /◉/);
-  assert.match(tree, /inspect/);
-  assert.equal(tree.includes("1.1"), false);
-
   assert.deepEqual(pi.entries.map((entry) => entry.customType), [
     "spine.archive.v1",
     "spine.archive.v1",
   ]);
   assert.equal(pi.entries[0].data.record.type, "sampling_started");
   assert.equal(pi.entries[1].data.record.type, "sampling_commit");
+  await pi.commands.get("spine-tree").handler("toggle", ctx.context);
+  const tree = widgetLines(widget).join("\n");
+  assert.match(tree, /Spine Tree/);
+  assert.match(tree, /◉/);
+  assert.match(tree, /inspect/);
+  assert.equal(tree.includes("1.1"), false);
+
   const after = await pi.emit("context", { type: "context", messages: [] }, ctx.context);
   // The descriptor is in the call's result; nothing follows the sampling that opened the node.
   assert.deepEqual(after.messages.slice(1).map((message) => message.role), ["assistant", "toolResult"]);
@@ -2534,6 +2536,49 @@ test("Pi custom compaction summarizes, durably barriers, and publishes replaceme
 
 
 
+test("the live tree follows the Pi session across branches and reloads, not a forked copy", async (t) => {
+  const pi = mockPi();
+  const entries = recordBranch(pi);
+  const ctx = extensionContext("original", { branch: entries });
+  createPiExtension()(pi.api);
+  t.after(() => pi.emit("session_shutdown", { reason: "quit" }, ctx.context));
+  await pi.emit("session_start", { reason: "new" }, ctx.context);
+  await pi.emit("message_end", { message: user("request") }, ctx.context);
+  await sample(pi, ctx, [{ id: "open", name: "spine_open", input: { goal: "inspect" } }]);
+  const beforeToggle = entries.slice();
+  const toggle = () => pi.commands.get("spine-tree").handler("toggle", ctx.context);
+  const lines = () => widgetLines(ctx.widgets.at(-1));
+  assert.deepEqual(lines(), []);
+  await toggle();
+  const shown = lines();
+  assert.match(shown.join(""), /inspect/);
+
+  async function resume(sessionId, branch) {
+    const resumed = mockPi();
+    const saved = extensionContext(sessionId, { branch, entries });
+    createPiExtension()(resumed.api);
+    await resumed.emit("session_start", { reason: "resume" }, saved.context);
+    const rows = widgetLines(saved.widgets.at(-1));
+    await resumed.emit("session_shutdown", { reason: "quit" }, saved.context);
+    assert.equal(saved.aborts, 0);
+    return rows;
+  }
+
+  assert.deepEqual(await resume("original", beforeToggle), shown);
+  assert.deepEqual(await resume("fork", entries), []);
+
+  const append = pi.api.appendEntry;
+  pi.api.appendEntry = () => { throw new Error("write failed"); };
+  await toggle();
+  assert.equal(ctx.notifications.at(-1)[1], "error");
+  assert.deepEqual(lines(), shown);
+  pi.api.appendEntry = append;
+
+  await toggle();
+  assert.deepEqual(lines(), []);
+  assert.deepEqual(await resume("original", entries), []);
+});
+
 test("optional browser connects synchronously and core invalidates it on session shutdown", async () => {
   const pi = mockPi();
   const ctx = extensionContext();
@@ -2697,6 +2742,7 @@ test("after a compaction the tree widget says the earlier branches were compacte
     await pi.emit("turn_end", { type: "turn_end", turnIndex: 0, message: call, toolResults: [result] }, ctx.context);
   };
   await pi.emit("session_start", { type: "session_start", reason: "new" }, ctx.context);
+  await pi.commands.get("spine-tree").handler("toggle", ctx.context);
   await record(user("request"));
   await toolTurn("open-1", "spine_open", { goal: "inspect" });
   await toolTurn("close-1", "spine_close", { memory: "inspected" });
@@ -2711,6 +2757,9 @@ test("after a compaction the tree widget says the earlier branches were compacte
     branchEntries: [...branch], signal: new AbortController().signal, reason: "manual", willRetry: false,
   }, ctx.context);
   assert.equal(result.compaction.summary, "summary");
+  const pending = branch.at(-1);
+  await pi.commands.get("spine-tree").handler("toggle", ctx.context);
+  assert.equal(branch.at(-1), pending, "a toggle must not separate the Spine and Pi compaction entries");
   // The new epoch is empty; the earlier one stays in the tree, compacted.
   assert.deepEqual(rows(), [
     "  └ ◌ compacted · 2 earlier branches · /spine-tree to look back",
