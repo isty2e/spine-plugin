@@ -224,11 +224,13 @@ export class SpineTreeBrowser implements SpineTreeView {
   }
 
   private moveMemory(width: number, delta: number): void {
-    while (delta < 0) {
+    if (delta < 0) {
       this.memorySectionOffset += delta;
-      if (this.memorySectionOffset >= 0 || this.memorySectionIndex === 0) break;
-      this.memorySectionIndex--;
-      this.memorySectionOffset += this.sectionLines(this.memorySectionIndex, width).length;
+      while (this.memorySectionOffset < 0 && this.memorySectionIndex > 0) {
+        this.memorySectionIndex--;
+        this.memorySectionOffset += this.sectionLines(this.memorySectionIndex, width).length;
+      }
+      this.memorySectionOffset = Math.max(0, this.memorySectionOffset);
     }
     while (delta > 0) {
       const lines = this.sectionLines(this.memorySectionIndex, width);

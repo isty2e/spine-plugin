@@ -127,6 +127,23 @@ test("memory reader advances across sections without joining them into one docum
   assert.match(browser.render(60, 12).join("\n"), /Second section/);
 });
 
+test("memory scrolling stops at the top and reverses across section boundaries", () => {
+  const { browser, data } = fixture();
+  data.memorySections = () => ["first", "second", "middle", "third\n\nfourth\n\nfifth"];
+  const move = action => {
+    browser.handleInput("tui.select." + action);
+    return browser.render(60, 10);
+  };
+  const first = move("confirm");
+  assert.deepEqual(move("up"), first);
+  assert.deepEqual(move("pageUp"), first);
+  const belowTop = move("down");
+  assert.notDeepEqual(move("down"), belowTop);
+  assert.deepEqual(move("up"), belowTop);
+  assert.notDeepEqual(move("pageDown"), belowTop);
+  assert.deepEqual(move("pageUp"), belowTop);
+});
+
 function extensionHarness(offers) {
   const commands = new Map();
   const notices = [];
