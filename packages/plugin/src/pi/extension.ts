@@ -242,7 +242,7 @@ interface MutableSessionSlot {
   pendingSpineCompaction: PendingSpineCompaction | null;
   compactionAbortCleanup: (() => void) | null;
   treeDisplay: SpineTreeDisplay;
-  samplingPrefix: unknown[] | null;
+  samplingLeaf: string | null;
 }
 
 /** Creates a real Pi extension factory backed by the packaged Node/WASM SDK. */
@@ -316,7 +316,7 @@ function activatePiExtension(
     pendingSpineCompaction: null,
     compactionAbortCleanup: null,
     treeDisplay: new SpineTreeDisplay(),
-    samplingPrefix: null,
+    samplingLeaf: null,
   };
   const expose = (exposure: "direct" | "hidden") => registerSpineTools(pi, slot, configToml, exposure);
   expose("direct");
@@ -528,7 +528,7 @@ function releaseSession(slot: MutableSessionSlot): void {
   slot.pendingSpineCompaction = null;
   slot.compactionAbortCleanup?.();
   slot.compactionAbortCleanup = null;
-  slot.samplingPrefix = null;
+  slot.samplingLeaf = null;
   disposeCurrent(slot);
   slot.initialization = null;
   slot.treeDisplay.reset();
@@ -730,7 +730,9 @@ function registerLifecycleHandlers(
       // such request ends in turn_end, so the hook opens the sampling. Provider
       // requests are not samplings: Pi's cache warmer replays the last one through
       // before_provider_request without a turn.
-      slot.samplingPrefix = structuredClone(branch);
+      // Pi entries are append-only. Pin the leaf before the assistant and tool
+      // results arrive; only a new child needs the full path to that leaf.
+      slot.samplingLeaf = branch.at(-1)?.id ?? null;
       await session.lifecycle.beginSampling();
       renderSpineTree(ctx, slot, session);
       return {
@@ -816,7 +818,7 @@ function registerLifecycleHandlers(
       const commitInfo = {
         sessionId: ctx.sessionManager.getSessionId(),
         commit,
-        entries: ctx.sessionManager.getBranch(),
+        entries: onSamplingCommitPublication || onSamplingCommit ? ctx.sessionManager.getBranch() : [],
       };
       boundary.stage = "sampling_commit_publication";
       const publication = await onSamplingCommitPublication?.(commitInfo);
@@ -1506,7 +1508,8 @@ function launchChildren(
 ): void {
   const births = unarrivedBirths(projection);
   if (births.length === 0) return;
-  const prefix = slot.samplingPrefix;
+  const leaf = slot.samplingLeaf;
+  let prefix: SessionEntry[] | undefined;
   const scope = childScope(ctx);
   const refs = new Map(birthRefs(ctx, births, compactionMode).map((ref) => [ref.producer.join("."), ref]));
   const recovery = spawnRecoveryPolicy(ctx, pi);
@@ -1519,8 +1522,11 @@ function launchChildren(
       signal,
       ...(recovery === undefined ? {} : { recovery }),
       executor: {
-        execute: (task, child) =>
-          executePiChild(pi, ctx, scope, ref, prefix, peers, task, child, sessionIds, compactionMode, childInvocation),
+        execute(task, child) {
+          prefix ??= leaf === null ? [] : ctx.sessionManager.getBranch(leaf);
+          if (leaf !== null && prefix.at(-1)?.id !== leaf) throw new Error("Pi Spawn birth context is unavailable");
+          return executePiChild(pi, ctx, scope, ref, prefix, peers, task, child, sessionIds, compactionMode, childInvocation);
+        },
       },
     });
   });

@@ -118,7 +118,10 @@ function extensionContext(sessionId = "pi-session", options = {}) {
       thinkingLevel: "low",
       sessionManager: {
         getSessionId: () => sessionId,
-        getBranch: () => options.branch ?? [],
+        getBranch(fromId) {
+          const branch = options.branch ?? [];
+          return fromId === undefined ? branch : branch.slice(0, branch.findIndex(entry => entry.id === fromId) + 1);
+        },
         getEntries: () => options.entries ?? options.branch ?? [],
         getHeader: () => options.header ?? null,
         getSessionFile: () => options.sessionFile,
@@ -905,6 +908,7 @@ test("Spawn returns at once; children start after the commit and each arrives on
   // The tool only acknowledges; nothing runs until turn_end commits the births.
   const spawn = { id: "spawn-1", name: "spine_spawn", input: { tasks: SPAWN_TASKS } };
   const spawnCall = assistant([{ type: "toolCall", id: spawn.id, name: spawn.name, arguments: spawn.input }], "toolUse");
+  const inherited = JSON.parse(JSON.stringify(branch));
   await pi.emit("context", { type: "context", messages: [] }, ctx.context);
   await pi.emit("message_end", { type: "message_end", message: spawnCall }, ctx.context);
   await pi.emit("tool_call", { type: "tool_call", toolCallId: spawn.id, toolName: spawn.name, input: spawn.input }, ctx.context);
@@ -929,7 +933,8 @@ test("Spawn returns at once; children start after the commit and each arrives on
   const sessionPath = alpha.args[alpha.args.indexOf("--session") + 1];
   const origin = branch.find((entry) => entry.message === spawnCall || entry.message?.content?.[0]?.id === spawn.id).id;
   assert.equal(sessionPath, join(dir, "spine-spawn", "pi-live", `${origin}.1.1.1.jsonl`));
-  assert.match(await readFile(sessionPath, "utf8"), /parent prefix TOKEN/);
+  const childLines = (await readFile(sessionPath, "utf8")).trim().split("\n").map(line => JSON.parse(line));
+  assert.deepEqual(childLines.slice(1, 1 + childLines[0].inheritedEntryCount), inherited);
 
   const arrivals = pi.sent.map(([message]) => message.details.arrival).sort((a, b) => a.producer.join(".").localeCompare(b.producer.join(".")));
   assert.deepEqual(arrivals.map(({ producer, outcome, memory }) => [producer.join("."), outcome, memory]), [
@@ -978,8 +983,7 @@ test("after a restart a child that ended is read back without running, a running
   const sessionFile = join(dir, "parent.jsonl");
   const pi = mockPi();
   const branch = recordBranch(pi);
-  const ctx = extensionContext("pi-restart", { sessionFile });
-  ctx.context.sessionManager.getBranch = () => branch;
+  const ctx = extensionContext("pi-restart", { sessionFile, branch });
   let release;
   const held = new Promise((resolve) => { release = resolve; });
   let started = 0;
@@ -1020,8 +1024,7 @@ test("after a restart a child continued from the dialog runs again and its arriv
   const sessionFile = join(dir, "parent.jsonl");
   const pi = mockPi();
   const branch = recordBranch(pi);
-  const ctx = extensionContext("pi-continue", { sessionFile });
-  ctx.context.sessionManager.getBranch = () => branch;
+  const ctx = extensionContext("pi-continue", { sessionFile, branch });
   let release;
   const held = new Promise((resolve) => { release = resolve; });
   let started = 0;
