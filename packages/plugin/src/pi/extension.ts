@@ -593,9 +593,12 @@ function registerLifecycleHandlers(
         // Pi records tool changes with the next prompt, not when the command runs.
         if (saved && !saved.newerPrompt) {
           setSpineTools(saved.tools);
-        } else if (hidden || saved) {
-          const recorded = currentPiToolDeclarations(branch).map(tool => tool.name).filter(isSpineToolName);
-          if (recorded.length) setSpineTools(activeSpineTools().filter(name => recorded.includes(name)));
+        } else if (hidden) {
+          // Re-registering a hidden tool must not undo a recorded removal.
+          // Pi activates newly registered tools the branch has never mentioned.
+          const { removed } = piToolState(branch);
+          const active = activeSpineTools();
+          if (active.some(name => removed.has(name))) setSpineTools(active.filter(name => !removed.has(name)));
         }
       }
       const session = await rebuild(ctx);
@@ -1019,7 +1022,7 @@ function foldPreparation({ event: { preparation }, messages }: CompactionView): 
 async function compactWithSpine({ event, messages }: CompactionView, ctx: ExtensionContext): Promise<SessionBeforeCompactResult> {
   const model = ctx.model;
   if (model === undefined) throw new Error("Pi compaction requires an active model");
-  const tools = currentPiToolDeclarations(event.branchEntries);
+  const { tools } = piToolState(event.branchEntries);
   const previous = event.preparation.previousSummary === undefined
     ? ""
     : `\n\nPrevious summary:\n${event.preparation.previousSummary}`;
@@ -1076,8 +1079,9 @@ type PiToolDeclaration = {
   parameters: Record<string, unknown>;
 };
 
-function currentPiToolDeclarations(branchEntries: readonly SessionEntry[]): PiToolDeclaration[] {
+function piToolState(branchEntries: readonly SessionEntry[]) {
   const tools = new Map<string, PiToolDeclaration>();
+  const removed = new Set<string>();
   for (const entry of branchEntries) {
     for (const message of sessionEntryToContextMessages(entry)) {
       if (!isPiHostSystemMessage(message)) continue;
@@ -1085,11 +1089,17 @@ function currentPiToolDeclarations(branchEntries: readonly SessionEntry[]): PiTo
         toolsRemoved?: readonly { name: string }[];
         toolsAdded?: readonly PiToolDeclaration[];
       };
-      for (const removed of system.toolsRemoved ?? []) tools.delete(removed.name);
-      for (const added of system.toolsAdded ?? []) tools.set(added.name, added);
+      for (const { name } of system.toolsRemoved ?? []) {
+        tools.delete(name);
+        removed.add(name);
+      }
+      for (const added of system.toolsAdded ?? []) {
+        tools.set(added.name, added);
+        removed.delete(added.name);
+      }
     }
   }
-  return [...tools.values()];
+  return { tools: [...tools.values()], removed };
 }
 
 /**

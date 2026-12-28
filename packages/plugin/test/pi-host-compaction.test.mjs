@@ -346,7 +346,29 @@ test("/spine off bypasses folding, tool calls and prompt injection; on replays t
   await h.emit("session_shutdown");
 });
 
-test("/spine on repairs an inactive tool list even if Pi reloads before the next prompt", async () => {
+test("returning from an off branch respects removals even when no Spine tools remain", async (t) => {
+  const h = createHarness();
+  createPiExtension({ compaction: "host" })(h.api);
+  t.after(() => h.emit("session_shutdown"));
+  await h.emit("session_start");
+  const tools = h.api.getActiveTools().map(name => ({ name, description: "", parameters: {} }));
+  await h.recordMessageEnd({ role: "system", toolsAdded: tools, timestamp: 1 });
+  await h.recordMessageEnd({ role: "system", toolsRemoved: tools, timestamp: 2 });
+  h.api.setActiveTools(["read"]);
+  await h.spine("off");
+  h.branch.pop();
+  await h.emit("session_tree");
+  assert.deepEqual(h.api.getActiveTools(), ["read"]);
+
+  await h.recordMessageEnd({ role: "system", toolsAdded: [tools[0]], timestamp: 3 });
+  await h.spine("off");
+  h.branch.pop();
+  await h.emit("session_tree");
+  assert.deepEqual(h.api.getActiveTools(), ["read", tools[0].name]);
+  assert.equal(h.aborts, 0);
+});
+
+test("/spine on restores its selection until Pi records the next prompt", async () => {
   const h = createHarness();
   createPiExtension({ compaction: "host" })(h.api);
   h.api.setActiveTools(["read"]);
@@ -359,6 +381,13 @@ test("/spine on repairs an inactive tool list even if Pi reloads before the next
   await h.emit("session_start", { reason: "reload" });
   assert.ok(h.api.getActiveTools().includes("spine_open"));
   assert.ok(h.api.getActiveTools().includes("read"));
+
+  const toolsRemoved = [...h.tools.keys()].map(name => ({ name }));
+  await h.recordMessageEnd({ role: "system", toolsRemoved, timestamp: 1 });
+  // On resume, Pi applies a new --tools +spine_open after replaying removals.
+  h.api.setActiveTools(["read", "spine_open"]);
+  await h.emit("session_start", { reason: "resume" });
+  assert.deepEqual(h.api.getActiveTools(), ["read", "spine_open"]);
   await h.emit("session_shutdown");
 });
 
