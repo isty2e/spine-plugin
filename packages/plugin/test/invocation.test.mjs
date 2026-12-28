@@ -1,15 +1,20 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import test from "node:test";
+
+import { parseArgs } from "@earendil-works/pi-coding-agent";
 
 import {
   canonicalizeExtensionPath,
   extractCliExtensionPaths,
   filterChildExtensionPaths,
   resolvePiInvocation,
+  withPromptArgs,
 } from "../dist/pi/invocation.js";
 
 const exists = (path) => path === "/abs/cli.js" || path === "/abs/cli.ts";
@@ -50,6 +55,15 @@ test("tsx CLI plus cli.ts keeps the tsx prefix in front of the Pi entry", () => 
       args: ["/abs/tsx", "--tsconfig", "/abs/tsconfig.json", "/abs/cli.ts"],
     },
   );
+});
+
+test("a prompt named cli.ts after a tsx entry cannot pull parent arguments into the launcher", () => {
+  const { args } = resolvePiInvocation({
+    execPath: "/usr/bin/node",
+    execArgv: [],
+    argv: ["node", "/abs/tsx", "/abs/app.ts", "--session", "parent", "--system-prompt", "/abs/cli.ts"],
+  }, (path) => exists(path) || path === "/abs/app.ts");
+  assert.deepEqual(args, ["/abs/tsx", "/abs/app.ts"]);
 });
 
 test("the parent's load flags go to the child, a relative -e resolved where the parent started; flags after -- are messages", () => {
@@ -95,6 +109,119 @@ test("the parent's load flags go to the child, a relative -e resolved where the 
       ],
     },
   );
+});
+
+function effectiveOptions(args) {
+  // Recent Pi versions also keep the original flag spellings for --resume.
+  const { resumeFlags, ...options } = parseArgs(args);
+  return options;
+}
+
+test("the running Node CLI decides whether --agent-dir consumes an option-shaped value", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-spine-cli-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const cli = join(dir, "cli.js");
+  await writeFile(cli, "");
+  const install = (version) => writeFile(join(dir, "package.json"), JSON.stringify({
+    name: "@earendil-works/pi-coding-agent", version,
+  }));
+  const launch = (...args) => resolvePiInvocation({
+    execPath: process.execPath, argv: [process.execPath, cli, ...args], execArgv: [],
+  });
+  await install("1.11.0");
+  const current = launch("--agent-dir", "--", "-nc", "--agent-dir", "--no-skills");
+  assert.deepEqual(current.args, [cli, "--no-context-files"]);
+  await install("1.1.0");
+  const legacy = launch("--system-prompt", "--agent-dir", "-nc");
+  assert.deepEqual(legacy.args, [cli, "--no-context-files"]);
+  await withPromptArgs(legacy.prompts, async (flags) => {
+    assert.equal(await readFile(effectiveOptions(flags).systemPrompt, "utf8"), "--agent-dir");
+  });
+
+  // Same wrapper, argv and environment, but only newer Pi consumes
+  // --agent-dir before --system-prompt can use it as a literal.
+  const wrapper = fileURLToPath(import.meta.url);
+  const loader = join(dir, "loader.mjs");
+  await writeFile(loader, "export const dispatch = (callback, image) => callback(image);");
+  const { dispatch } = await import(pathToFileURL(loader).href);
+  const wrapped = () => dispatch(resolvePiInvocation, {
+    execPath: process.execPath,
+    argv: [process.execPath, wrapper, "--system-prompt", "--agent-dir", dir, "-nc"],
+    execArgv: [],
+    env: { PI_CODING_AGENT_DIR: dir },
+  });
+  assert.deepEqual(wrapped().args, [wrapper, "--no-context-files"]);
+  await install("1.11.0");
+  const modern = wrapped();
+  assert.deepEqual(modern.args, [wrapper]);
+  await withPromptArgs(modern.prompts, async (flags) => {
+    assert.equal(await readFile(effectiveOptions(flags).systemPrompt, "utf8"), "-nc");
+  });
+});
+
+test("a child inherits resource selection and prompts, not parent session, runtime or message arguments", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-spine-invocation-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const rules = join(dir, "rules.md");
+  const inline = join(dir, "inline");
+  await writeFile(rules, "original rules");
+  const { args, prompts } = resolvePiInvocation({
+    execPath: "/usr/bin/node",
+    execArgv: [],
+    argv: [
+      "node", "/abs/cli.js", "--session", "parent.jsonl", "--api-key", "parent-only",
+      "-ns", "--skill", "./skills", "--skill", "~/other", "--skill", "team:review", "-np", "--prompt-template", "review.md",
+      "--no-themes", "--theme", "custom.json", "-nc", "-a", "-na",
+      "--model", "old-model", "--tools", "read", "--thinking", "low", "--mode", "rpc",
+      "--system-prompt", rules, "--append-system-prompt", inline,
+      "--append-system-prompt", "/abs/cli.ts", "@file", "--", "--no-mcp", "message",
+    ],
+  }, exists);
+  await writeFile(rules, "changed rules");
+  await writeFile(inline, "not the inline prompt");
+
+  assert.equal(args[0], "/abs/cli.js");
+  const options = await withPromptArgs(prompts, async (flags) => {
+    const parsed = effectiveOptions([...args.slice(1), ...flags]);
+    assert.equal(await readFile(parsed.systemPrompt, "utf8"), "original rules");
+    assert.deepEqual(await Promise.all(parsed.appendSystemPrompt.map(path => readFile(path, "utf8"))), [inline, "/abs/cli.ts"]);
+    return parsed;
+  });
+  for (const path of [options.systemPrompt, ...options.appendSystemPrompt]) assert.equal(existsSync(path), false);
+  assert.deepEqual(effectiveOptions(args.slice(1)), {
+    ...effectiveOptions([]),
+    noSkills: true,
+    skills: [join(process.cwd(), "skills"), join(homedir(), "other"), join(process.cwd(), "team:review")],
+    noPromptTemplates: true,
+    promptTemplates: [join(process.cwd(), "review.md")],
+    noThemes: true,
+    themes: [join(process.cwd(), "custom.json")],
+    noContextFiles: true,
+    projectTrustOverride: false,
+  });
+});
+
+test("flag-shaped prompt text is neither a resource option nor an already loaded extension", async () => {
+  const { command, args, prompts } = resolvePiInvocation({
+    execPath: "/abs/pi-binary",
+    execArgv: [],
+    argv: ["/abs/pi-binary", "/$bunfs/root/cli", "--system-prompt", "--no-mcp",
+      "--append-system-prompt", "--extension=/wrapper.js", "--append-system-prompt", "--", "-nc"],
+  }, exists);
+
+  assert.equal(command, "/abs/pi-binary");
+  let promptPath;
+  const failure = new Error("failed launch");
+  await assert.rejects(withPromptArgs(prompts, async (flags) => {
+    const options = effectiveOptions([...args, ...flags]);
+    promptPath = options.systemPrompt;
+    assert.equal(await readFile(promptPath, "utf8"), "--no-mcp");
+    assert.deepEqual(await Promise.all(options.appendSystemPrompt.map(path => readFile(path, "utf8"))), ["--extension=/wrapper.js", "--"]);
+    assert.deepEqual(effectiveOptions(args), { ...effectiveOptions([]), noContextFiles: true });
+    assert.deepEqual(filterChildExtensionPaths(["/wrapper.js"], args), ["/wrapper.js"]);
+    throw failure;
+  }), failure);
+  assert.equal(existsSync(promptPath), false);
 });
 
 test("tsx loaders stay in front of cli.ts", () => {

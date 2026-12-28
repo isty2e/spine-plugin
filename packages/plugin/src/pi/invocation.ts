@@ -1,6 +1,12 @@
-import { existsSync, realpathSync } from "node:fs";
-import { homedir } from "node:os";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import * as nodeModule from "node:module";
+import { homedir, tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import * as util from "node:util";
+
+import { parseArgs, VERSION } from "@earendil-works/pi-coding-agent";
 
 export interface ProcessImage {
   execPath: string;
@@ -11,78 +17,196 @@ export interface ProcessImage {
 export interface PiInvocation {
   command: string;
   args: string[];
+  prompts?: readonly PromptInput[];
 }
 
 /**
  * Reconstruct the running Node/Bun image so a Spawn child can load TypeScript
  * the same way the parent did. Copy execArgv (tsx loaders, strip-types, ...);
  * drop only inspector flags so a debug parent does not bind the same port.
- * The parent's choice of what loads (extensions, MCP, project trust) goes
- * along, so the child loads the same set rather than rediscovering it.
+ * Inherit the parent's resource, trust and prompt options for the child.
  */
 export function resolvePiInvocation(
   image: ProcessImage,
   exists: (path: string) => boolean = existsSync,
 ): PiInvocation {
-  const selection = loadFlags(image.argv);
   const cliIndex = findPiCliIndex(image.argv, exists);
-  if (cliIndex >= 1) {
-    return {
-      command: image.execPath,
-      args: [...childExecArgv(image.execArgv), ...image.argv.slice(1, cliIndex + 1), ...selection],
-    };
+  const raw = image.argv.slice(cliIndex + 1);
+  const parsed = parseArgs(piOptions(raw, cliIndex ? image.argv[cliIndex] : undefined));
+  const args = loadFlags(parsed);
+  const prompts: PromptInput[] = [];
+  if (parsed.systemPrompt !== undefined) prompts.push(promptInput("--system-prompt", parsed.systemPrompt));
+  for (const value of parsed.appendSystemPrompt ?? []) prompts.push(promptInput("--append-system-prompt", value));
+
+  let command = image.execPath;
+  if (cliIndex > 0) {
+    args.unshift(...childExecArgv(image.execArgv), ...image.argv.slice(1, cliIndex + 1));
+  } else if (/^(node|bun)(\.exe)?$/.test(basename(command).toLowerCase())) {
+    command = "pi";
   }
-  const script = image.argv[1];
-  if (script !== undefined && !script.startsWith("/$bunfs/root/") && exists(script)) {
-    return {
-      command: image.execPath,
-      args: [...childExecArgv(image.execArgv), script, ...selection],
-    };
+  return prompts.length ? { command, args, prompts } : { command, args };
+}
+
+// Pi can load the plugin with a different copy of the peer dependency.
+// A Node wrapper has no Pi manifest of its own; in that case look up
+// the package dispatching session_start, not the wrapper's dependencies.
+function piVersion(script: string | undefined): string {
+  if (!script || !("findPackageJSON" in nodeModule) || typeof nodeModule.findPackageJSON !== "function") {
+    return VERSION;
   }
-  const executable = basename(image.execPath).toLowerCase();
-  return /^(node|bun)(\.exe)?$/.test(executable)
-    ? { command: "pi", args: selection }
-    : { command: image.execPath, args: selection };
+  const find = nodeModule.findPackageJSON;
+  function versionAt(url: string): string | undefined {
+    try {
+      const path = find(url);
+      if (path) {
+        const pkg = JSON.parse(readFileSync(path, "utf8"));
+        if (pkg.name === "@earendil-works/pi-coding-agent" && typeof pkg.version === "string") return pkg.version;
+      }
+    } catch {
+      // No readable package manifest (for example a virtual module).
+    }
+    return undefined;
+  }
+  const version = versionAt(pathToFileURL(script).href);
+  if (version) return version;
+  if ("getCallSites" in util && typeof util.getCallSites === "function") {
+    let frames: { scriptName: string }[];
+    try {
+      frames = util.getCallSites();
+    } catch {
+      return VERSION;
+    }
+    for (const { scriptName } of frames) {
+      if (!scriptName.startsWith("file:")) continue;
+      const host = versionAt(scriptName);
+      if (host) return host;
+    }
+  }
+  return VERSION;
+}
+
+// Pi 1.7+ consumes --agent-dir before parseArgs. The directory is already
+// inherited via PI_CODING_AGENT_DIR, which earlier hosts also support.
+function piOptions(args: string[], script: string | undefined): string[] {
+  if (!args.includes("--agent-dir")) return args;
+  const [major = 0, minor = 0] = piVersion(script).split(".").map(Number);
+  if (major < 1 || (major === 1 && minor < 7)) return args;
+  const options: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === "--") {
+      options.push(...args.slice(i));
+      break;
+    }
+    if (args[i] === "--agent-dir") i++;
+    else options.push(args[i]!);
+  }
+  return options;
+}
+
+interface PromptInput {
+  flag: "--system-prompt" | "--append-system-prompt";
+  text: string | null;
+}
+
+// Resolve explicit inputs once at session start. Like Pi's resource loader,
+// use the literal argument if the file cannot be read.
+function promptInput(flag: PromptInput["flag"], value: string): PromptInput {
+  if (!value) return { flag, text: null };
+  try {
+    if (statSync(value, { throwIfNoEntry: false })?.isFile()) {
+      return { flag, text: readFileSync(value, "utf8") };
+    }
+  } catch {
+    // Fall through to the same literal as Pi's resource loader.
+  }
+  // Pi strips one BOM from file contents, but not from an inline argument.
+  return { flag, text: value.startsWith("\uFEFF") ? "\uFEFF" + value : value };
 }
 
 /**
- * Pi's flags that choose what loads (cli/args.ts spellings; `--` ends options).
- * Pi resolves a relative -e against the directory it started in, while the child
- * starts in the session's cwd, so a relative path goes as resolved here.
+ * Pi reinterprets any argument naming an existing file in the child's cwd.
+ * Give it private snapshots instead, keeping file contents out of argv.
  */
-function loadFlags(argv: readonly string[]): string[] {
+export async function withPromptArgs<T>(
+  prompts: PiInvocation["prompts"],
+  run: (args: string[]) => Promise<T>,
+): Promise<T> {
+  if (!prompts?.length) return run([]);
+  const dir = await mkdtemp(join(tmpdir(), "pi-spine-prompts-"));
+  try {
+    const args: string[] = [];
+    for (const [i, { flag, text }] of prompts.entries()) {
+      if (text === null) {
+        args.push(flag, "");
+        continue;
+      }
+      const path = join(dir, String(i));
+      await writeFile(path, text, { mode: 0o600 });
+      args.push(flag, path);
+    }
+    return await run(args);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+// Pi's CLI treats only its package sources as nonlocal; "team:review"
+// is a relative filename. Resolve CLI paths before the child changes cwd.
+function resolveCliPath(path: string): string {
+  if (path.startsWith("file://")) return fileURLToPath(path);
+  if (path === "~") return homedir();
+  if (path.startsWith("~/") || (process.platform === "win32" && path.startsWith("~\\"))) {
+    return join(homedir(), path.slice(2));
+  }
+  if (process.platform === "win32") {
+    const drive = /^\/(?:mnt\/|cygdrive\/)?([a-z])(?:\/(.*))?$/i.exec(path);
+    if (drive && !path.includes("\\")) return resolve(drive[1]!.toUpperCase() + ":/", drive[2] ?? "");
+  }
+  return resolve(path);
+}
+
+/**
+ * Pi owns option spelling, aliases, value consumption and the end of options.
+ * Only inherit resource and instruction choices. The child gets its own
+ * session, assignment and runtime flags, not the parent's original request.
+ */
+function loadFlags(parsed: ReturnType<typeof parseArgs>): string[] {
   const out: string[] = [];
-  for (let i = 1; i < argv.length && argv[i] !== "--"; i += 1) {
-    const arg = argv[i]!;
-    if (arg === "--no-extensions" || arg === "-ne") {
-      out.push("--no-extensions");
-    } else if (arg === "--no-mcp") {
-      out.push("--no-mcp");
-    } else if (arg === "--approve" || arg === "-a") {
-      out.push("--approve");
-    } else if (arg === "--no-approve" || arg === "-na") {
-      out.push("--no-approve");
-    } else if ((arg === "--extension" || arg === "-e") && i + 1 < argv.length) {
-      const path = argv[++i]!;
-      // A source with a scheme (npm:, builtin:, file:), ~ or an absolute path means the same in any cwd.
-      out.push("--extension", /^(?:[a-z][a-z0-9+.-]*:|~|\/)/i.test(path) ? path : resolve(path));
+  if (parsed.noExtensions) out.push("--no-extensions");
+  if (parsed.noSkills) out.push("--no-skills");
+  if (parsed.noPromptTemplates) out.push("--no-prompt-templates");
+  if (parsed.noThemes) out.push("--no-themes");
+  if (parsed.noContextFiles) out.push("--no-context-files");
+  for (const [flag, paths] of [
+    ["--extension", parsed.extensions],
+    ["--skill", parsed.skills],
+    ["--prompt-template", parsed.promptTemplates],
+    ["--theme", parsed.themes],
+  ] as const) {
+    for (const path of paths ?? []) {
+      const source = /^(?:npm|git|github|http|https|ssh|builtin):/.test(path.trim());
+      out.push(flag, source ? path : resolveCliPath(path));
     }
   }
+  if (parsed.noMcp) out.push("--no-mcp");
+  if (parsed.projectTrustOverride !== undefined) out.push(parsed.projectTrustOverride ? "--approve" : "--no-approve");
   return out;
 }
 
+// Zero means no script to replay. Stop at the entry point: a later cli.ts
+// can be a resource or a prompt, with session-specific arguments before it.
 function findPiCliIndex(argv: readonly string[], exists: (path: string) => boolean): number {
-  for (let i = argv.length - 1; i >= 1; i -= 1) {
-    const arg = argv[i]!;
-    if (arg.startsWith("-") || arg.startsWith("/$bunfs/root/")) {
-      continue;
+  const script = argv[1];
+  if (!script || script.startsWith("-") || script.startsWith("/$bunfs/root/")) return 0;
+  if (basename(script) === "tsx" || /[/\\]tsx[/\\]dist[/\\]cli\.mjs$/.test(script)) {
+    let entry = 2;
+    while (argv[entry]?.startsWith("-")) {
+      entry += argv[entry] === "--tsconfig" ? 2 : 1;
     }
-    const name = basename(arg);
-    if ((name === "cli.ts" || name === "cli.js") && exists(arg)) {
-      return i;
-    }
+    const path = argv[entry];
+    if (path && exists(path)) return entry;
   }
-  return -1;
+  return exists(script) ? 1 : 0;
 }
 
 function childExecArgv(execArgv: readonly string[]): string[] {
@@ -153,7 +277,9 @@ export function extractCliExtensionPaths(args: readonly string[]): string[] {
   const out: string[] = [];
   for (let i = 0; i < args.length && args[i] !== "--"; i += 1) {
     const arg = args[i]!;
-    if ((arg === "--extension" || arg === "-e") && i + 1 < args.length) {
+    if (arg === "--system-prompt" || arg === "--append-system-prompt") {
+      i += 1;
+    } else if ((arg === "--extension" || arg === "-e") && i + 1 < args.length) {
       out.push(args[++i]!);
     } else if (arg.startsWith("--extension=")) {
       out.push(arg.slice("--extension=".length));

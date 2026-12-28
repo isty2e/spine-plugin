@@ -79,6 +79,8 @@ import {
   extractCliExtensionPaths,
   filterChildExtensionPaths,
   resolvePiInvocation,
+  withPromptArgs,
+  type PiInvocation,
 } from "./invocation.js";
 import { linesComponent } from "./tui-width.js";
 import {
@@ -536,6 +538,8 @@ function releaseSession(slot: MutableSessionSlot): void {
   slot.treeDisplay.reset();
 }
 
+type ChildLauncher = PiChildInvocationFactory | PiInvocation;
+
 function registerLifecycleHandlers(
   pi: ExtensionAPI,
   slot: MutableSessionSlot,
@@ -546,7 +550,8 @@ function registerLifecycleHandlers(
   compactor?: Compactor,
   publishCommitted?: (record: PostCommitRecord) => Promise<void>,
 ): void {
-  const { onSessionReady, onSamplingCommitPublication, onSamplingCommit, childInvocation } = options;
+  const { onSessionReady, onSamplingCommitPublication, onSamplingCommit } = options;
+  let childInvocation: ChildLauncher;
   let childMode = false;
   let stopParentWatch: (() => void) | null = null;
   let compacting = false;
@@ -677,6 +682,9 @@ function registerLifecycleHandlers(
 
   pi.on("session_start", async (_event, ctx) => {
     if (slot.mode !== "sdk" && slot.mode !== "off") return;
+    // Pi loads prompt files after extension factories run. Snapshot only
+    // explicit CLI inputs, before per-turn hooks add their own instructions.
+    childInvocation = options.childInvocation ?? resolvePiInvocation(process);
     compacting = false;
     if (ctx.mode === "tui") slot.treeDisplay.visible = sessionTreeVisible(ctx);
     childMode = pi.getFlag(CHILD_FLAG) === true;
@@ -1294,7 +1302,7 @@ async function executePiChild(
   child: SpawnChildContext,
   sessionIds: Map<number, string>,
   compactionMode: PiCompactionOwnership,
-  childInvocation?: PiChildInvocationFactory,
+  childInvocation: ChildLauncher,
 ): Promise<SpawnChildTerminal> {
   child.signal.throwIfAborted();
   const producer = child.producer.join(".");
@@ -1339,9 +1347,8 @@ async function executePiChild(
   child.signal.throwIfAborted();
   const activeExtensionPath = resolveActiveExtensionPath(pi);
   const defaultExtensionPath = activeExtensionPath ?? EXTENSION_MODULE_PATH;
-  const invocation: PiChildInvocation = childInvocation === undefined
-    ? piInvocation()
-    : await childInvocation({
+  const invocation: PiChildInvocation = typeof childInvocation === "function"
+    ? await childInvocation({
       producer,
       attempt: child.attempt,
       mode: child.mode,
@@ -1349,7 +1356,8 @@ async function executePiChild(
       sessionPath: destPath,
       assignment,
       task,
-    });
+    })
+    : childInvocation;
   child.signal.throwIfAborted();
   if (typeof invocation.command !== "string" || invocation.command.length === 0) {
     throw new Error("Pi Spawn child invocation requires a command");
@@ -1369,26 +1377,31 @@ async function executePiChild(
     ? [`--${CHILD_COMPACTION_FLAG}=host`]
     : [];
   const tools = pi.getActiveTools();
-  const result = await withChildWriter(scope, birth, child.attempt, () => pi.exec(
-    invocation.command,
-    [
-      ...invocationArgs,
-      "--mode",
-      "json",
-      "-p",
-      "--session",
-      destPath,
-      ...extraExtensionPaths.flatMap((path) => ["--extension", path]),
-      `--${CHILD_FLAG}=true`,
-      `--${PARENT_PID_FLAG}=${process.pid}`,
-      ...childCompactionArgs,
-      // The child runs with exactly the parent's active tools.
-      ...(tools.length === 0 ? ["--no-tools"] : ["--tools", tools.join(",")]),
-      ...childRuntimeFlags(ctx),
-      prompt,
-    ],
-    { cwd: ctx.cwd, signal: child.signal },
-  ));
+  const prompts = typeof childInvocation === "function" ? undefined : childInvocation.prompts;
+  const result = await withPromptArgs(prompts, (promptArgs) => {
+    child.signal.throwIfAborted();
+    return withChildWriter(scope, birth, child.attempt, () => pi.exec(
+      invocation.command,
+      [
+        ...invocationArgs,
+        ...promptArgs,
+        "--mode",
+        "json",
+        "-p",
+        "--session",
+        destPath,
+        ...extraExtensionPaths.flatMap((path) => ["--extension", path]),
+        `--${CHILD_FLAG}=true`,
+        `--${PARENT_PID_FLAG}=${process.pid}`,
+        ...childCompactionArgs,
+        // The child runs with exactly the parent's active tools.
+        ...(tools.length === 0 ? ["--no-tools"] : ["--tools", tools.join(",")]),
+        ...childRuntimeFlags(ctx),
+        prompt,
+      ],
+      { cwd: ctx.cwd, signal: child.signal },
+    ));
+  });
   const executionRef = `${producer}:attempt-${child.attempt}:${sessionId}`;
   // The child's own session is its result record, the same one recovery reads.
   const { open, terminal: end } = readChildState(destPath);
@@ -1472,7 +1485,7 @@ function launchChildren(
   session: ActivePiSession,
   projection: SpineProjection,
   compactionMode: PiCompactionOwnership,
-  childInvocation?: PiChildInvocationFactory,
+  childInvocation: ChildLauncher,
 ): void {
   const births = unarrivedBirths(projection);
   if (births.length === 0) return;
@@ -1514,7 +1527,7 @@ async function recoverChildren(
   slot: MutableSessionSlot,
   session: ActivePiSession,
   compactionMode: PiCompactionOwnership,
-  childInvocation?: PiChildInvocationFactory,
+  childInvocation: ChildLauncher,
 ): Promise<void> {
   const births = unarrivedBirths(session.latestContext.projection);
   if (births.length === 0) return;
@@ -1777,14 +1790,6 @@ function resolveActiveExtensionPath(pi: ExtensionAPI): string | undefined {
     return trimmed;
   }
   return undefined;
-}
-
-function piInvocation(): { command: string; args: string[] } {
-  return resolvePiInvocation({
-    execPath: process.execPath,
-    execArgv: process.execArgv,
-    argv: process.argv,
-  });
 }
 
 function renderSpineTree(ctx: ExtensionContext, slot: MutableSessionSlot, session: ActivePiSession): void {
