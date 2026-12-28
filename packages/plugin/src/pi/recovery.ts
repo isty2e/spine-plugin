@@ -280,30 +280,29 @@ export function planReplay(
   };
 }
 
-// A checkpoint replaces the preceding Pi messages, but user anchors count
-// across checkpoints. Keep complete epochs if any Spine operation relies on
-// their sources, and always keep the live tail and original boundary numbers.
+// Operations and arrivals can depend on all sources up to that point. Only
+// discard plain Pi traffic after them at a checkpoint. User numbering spans
+// checkpoints, so keep user anchors, original boundaries and the entire live tail.
 function runtimeReplayInputs(inputs: readonly ReplayItem[]): ReplayItem[] {
   const replay: ReplayItem[] = [];
   let start = 0;
-  let plain = true;
+  let keepThrough = -1;
   for (let i = 0; i < inputs.length; i++) {
     const item = inputs[i]!;
     if (item.type !== "compact") {
       if (item.type !== "source" || (item.character.type !== "message" && item.character.type !== "opaque")) {
-        plain = false;
+        keepThrough = i;
       }
       continue;
     }
     for (; start < i; start++) {
       const source = inputs[start]!;
-      if (!plain || (source.type === "source" && source.character.type === "message" && source.character.role === "user")) {
+      if (start <= keepThrough || (source.type === "source" && source.character.type === "message" && source.character.role === "user")) {
         replay.push(source);
       }
     }
     replay.push(item);
     start = i + 1;
-    plain = true;
   }
   return replay.concat(inputs.slice(start));
 }

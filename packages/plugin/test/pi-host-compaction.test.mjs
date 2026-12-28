@@ -1078,6 +1078,34 @@ test("a native checkpoint supersedes an oversized Pi history without renumbering
   assert.equal(resumed.aborts, 0);
 });
 
+test("a checkpoint lets Spine resume after an oversized off interval following a committed turn", async (t) => {
+  const h = createHarness();
+  createPiExtension({ compaction: "host" })(h.api);
+  t.after(() => h.emit("session_shutdown"));
+  await h.emit("session_start");
+  await h.recordMessageEnd(user("first"));
+  await h.runTurn([{ id: "open", name: "spine_open", input: { goal: "first task" } }]);
+  await h.spine("off");
+  await h.recordMessageEnd(user("plain question"));
+  for (let i = 0; i < 4200; i++) {
+    await h.recordMessageEnd({ role: "custom", customType: "progress", content: "old progress", display: false });
+  }
+  const kept = await h.recordMessageEnd(user("kept"));
+  await h.spine("on");
+  assert.deepEqual(h.api.getActiveTools(), []);
+
+  h.appendCompaction({ summary: "checkpoint", firstKeptEntryId: kept.id, tokensBefore: 90000 });
+  await h.spine("on");
+  assert.ok(h.api.getActiveTools().includes("spine_open"));
+  await h.recordMessageEnd(user("next"));
+  const sent = await h.runTurn([], "done");
+  assert.deepEqual(sent.map(m => m.summary ?? m.content), ["checkpoint", "kept", "[U4]\nnext"]);
+
+  await h.emit("session_start", { reason: "reload" });
+  assert.deepEqual((await h.emitContext()).slice(0, sent.length), sent);
+  assert.equal(h.aborts, 0);
+});
+
 test('adopted native-compaction branch replays via Pi buildSessionProjection in host mode and faults with hint in default spine mode', async () => {
   const nativeBranch = [
     {
