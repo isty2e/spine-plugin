@@ -135,6 +135,8 @@ function createHarness(sessionId = "host-compact-session") {
     sessionManager: {
       getSessionId: () => sessionId,
       getBranch: fromId => fromId === undefined ? branch : branch.slice(0, branch.findIndex(entry => entry.id === fromId) + 1),
+      getLeafId: () => branch.at(-1)?.id ?? null,
+      getEntry: id => branch.findLast(entry => entry.id === id),
       getHeader: () => null,
       getSessionFile: () => undefined,
     },

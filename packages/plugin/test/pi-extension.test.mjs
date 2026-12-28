@@ -260,6 +260,40 @@ test("durable context-only custom messages enter canonical context once and pres
   assert.equal(ctx.aborts, 0);
 });
 
+test("ordinary sampling sees kept edits and silent messages without rereading summarized history", async (t) => {
+  const manager = SessionManager.inMemory();
+  manager.appendMessage(user("summarized"));
+  const kept = manager.appendMessage(user("kept"));
+  manager.appendCompaction("checkpoint", kept, 500);
+  const pi = mockPi();
+  const harness = extensionContext();
+  const ctx = harness.context;
+  ctx.sessionManager = manager;
+  pi.api.appendEntry = (type, data) => manager.appendCustomEntry(type, data);
+  createPiExtension({ compaction: "host" })(pi.api);
+  t.after(() => pi.emit("session_shutdown", { type: "session_shutdown" }, ctx));
+  await pi.emit("session_start", { type: "session_start", reason: "resume" }, ctx);
+
+  manager.appendContextEdit(kept, { content: "revised" });
+  manager.appendCustomMessageEntry("resource-update", "silent", false);
+  const messages = manager.buildSessionProjection().messages;
+  const reads = t.mock.method(manager, "getBranch");
+  const live = await pi.emit("context", { type: "context", messages }, ctx);
+  assert.deepEqual(live.messages.map(m => m.summary ?? m.content), ["checkpoint", "revised", "silent"]);
+  const reply = assistant([{ type: "text", text: "done" }]);
+  await pi.emit("message_end", { type: "message_end", message: reply }, ctx);
+  manager.appendMessage(reply);
+  await pi.emit("turn_end", { type: "turn_end", message: reply, toolResults: [] }, ctx);
+  await pi.emit("agent_settled", { type: "agent_settled", aborted: false }, ctx);
+
+  assert.equal(reads.mock.callCount(), 0);
+  reads.mock.restore();
+  await pi.emit("session_start", { type: "session_start", reason: "reload" }, ctx);
+  const resumed = await pi.emit("context", { type: "context", messages: manager.buildSessionProjection().messages }, ctx);
+  assert.deepEqual(resumed.messages, [...live.messages, reply]);
+  assert.equal(harness.aborts, 0);
+});
+
 test("custom steering after a silent durable message preserves sources and committed replay", async (t) => {
   const branch = [];
   const pi = mockPi();
