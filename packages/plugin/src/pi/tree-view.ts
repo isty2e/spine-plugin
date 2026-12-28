@@ -28,7 +28,7 @@ type DisplaySession = {
   sessionId: string;
   generation: number;
   projection: SpineProjection;
-  signature: string;
+  signature: string | null;
   contribution: Contribution | null;
   requestRender: () => void;
 };
@@ -43,20 +43,33 @@ export class SpineTreeDisplay {
   }
 
   set visible(visible: boolean) {
+    if (this.showLiveTree === visible) return;
     this.showLiveTree = visible;
-    if (this.current !== null) this.redraw(this.current);
+    const current = this.current;
+    if (current === null) return;
+    try {
+      current.signature = this.signature(current.projection);
+      this.redraw(current);
+    } catch (error) {
+      this.report(current.ctx, error);
+    }
+  }
+
+  private signature(projection: SpineProjection): string | null {
+    return this.visible ? displayTreeSignature(projection) : null;
   }
 
   publish(ctx: ExtensionContext, generation: number, projection: SpineProjection): void {
     if (ctx.mode !== "tui") return;
     try {
       const sessionId = ctx.sessionManager.getSessionId();
+      const signature = this.signature(projection);
       let current = this.current;
       if (current === null || current.generation !== generation || current.sessionId !== sessionId) {
         this.reset();
         current = {
           ctx, sessionId, generation, projection,
-          signature: displayTreeSignature(projection),
+          signature,
           contribution: null,
           requestRender() {},
         };
@@ -80,7 +93,6 @@ export class SpineTreeDisplay {
       }
       // Always retain the newest projection, including memory-only changes.
       current.projection = projection;
-      const signature = displayTreeSignature(projection);
       if (signature !== current.signature) {
         current.signature = signature;
         if (current.contribution === null) this.redraw(current);

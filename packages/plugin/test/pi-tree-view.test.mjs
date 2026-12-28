@@ -78,10 +78,24 @@ test("browsing a hidden tree temporarily shows the browser and keeps the latest 
   assert.deepEqual(f.component.render(80), []);
   f.display.visible = true;
   assert.match(f.component.render(80).join("\n"), /updated/);
+
+  f.display.visible = false;
+  const redraws = f.redraws;
+  f.display.publish(f.ctx, 1, projection("hidden update"));
+  assert.equal(f.redraws, redraws);
+  f.display.visible = true;
+  assert.match(f.component.render(80).join("\n"), /hidden update/);
+  const shown = f.redraws;
+  f.display.publish(f.ctx, 1, projection("hidden update"));
+  assert.equal(f.redraws, shown);
+  f.display.publish(f.ctx, 1, projection("updated"));
+  assert.ok(f.redraws > shown);
+  assert.match(f.component.render(80).join("\n"), /updated/);
 });
 
 test("snapshot sees memory changes even when the default tree drawing signature is unchanged", () => {
   const f = fixture();
+  f.display.visible = true;
   f.display.publish(f.ctx, 1, projection());
   const memory = [{ Summary: { owner_node: [1, 1], source: { start: 1, end: 2 }, body: "updated memory" } }];
   f.display.publish(f.ctx, 1, projection("first", memory));
