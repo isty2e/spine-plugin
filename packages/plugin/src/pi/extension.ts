@@ -602,11 +602,13 @@ function registerLifecycleHandlers(
     if (checkpoint?.type !== "compaction" || !await options.hostReplaysKept?.(checkpoint, ctx)) return;
     const retained = new Set<string>();
     for (let i = 0; i < at; i++) retained.add(entries[i]!.id);
-    // The host would replay the old content even if we sent the revised copy too.
-    for (let i = at + 1; i < entries.length; i++) {
-      const entry = entries[i]!;
-      if (entry.type === "context_edit" && retained.has(entry.targetId)) {
-        throw new PiContextConflict("A retained message was edited after this checkpoint. Native replay would send the old version. Branch before compaction or switch to a portable summary and reload.");
+    // Only the final Pi view matters: a later edit can undo an earlier one.
+    // A checkpoint's projection is a prefix of the current projection by entry.
+    if (entries.some((entry, i) => i > at && entry.type === "context_edit" && retained.has(entry.targetId))) {
+      const saved = buildSessionProjection(entries.slice(0, at + 1)).entries;
+      const current = buildSessionProjection(entries as SessionEntry[]).entries;
+      if (saved.some((entry, i) => !isDeepStrictEqual(entry.messages, current[i]?.messages))) {
+        throw new PiContextConflict("A retained message differs from its checkpoint. Native replay would send the old version. Branch before compaction or switch to a portable summary and reload.");
       }
     }
     return retained;

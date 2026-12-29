@@ -1767,6 +1767,8 @@ test("a provider replaying the retained window gets the checkpoint and only the 
     return { messages: messages.map(m => m.role === "user" && m.content.includes("new question")
       ? { ...m, content: "filtered question" } : m) };
   });
+  h.edit(kept, null);
+  h.edit(kept, { content: "retained" });
   const replayed = await h.runTurn([], "new reply");
   assert.deepEqual(replayed.map(m => m.role), ["compactionSummary", "user"]);
   assert.match(seen, /retained[^]*MEM_A/);
@@ -1784,22 +1786,26 @@ test("a provider replaying the retained window gets the checkpoint and only the 
   assert.equal(h.aborts, 1);
 });
 
-test("a request filter cannot silently edit a fixed provider snapshot", async (t) => {
-  const h = createHarness();
-  createPiExtension({ compaction: "host", hostReplaysKept: () => true })(h.api);
-  t.after(() => h.emit("session_shutdown"));
-  await h.emit("session_start");
-  const kept = await h.recordMessageEnd(user("original"));
-  const compactionEntry = h.appendCompaction({ summary: "summary", firstKeptEntryId: kept.id, tokensBefore: 100 });
-  await h.emit("session_compact", { compactionEntry });
-  await h.recordMessageEnd(user("next"));
-  h.api.on("context", ({ messages }) => {
-    const prior = messages.find(m => m.role === "user" && m.content.includes("original"));
-    if (prior) prior.content = "revised";
+for (const phase of ["context", "context_with_system"]) {
+  test(`a ${phase} filter cannot silently edit a fixed provider snapshot`, async (t) => {
+    const h = createHarness();
+    const edit = ({ messages }) => {
+      const prior = messages.find(m => m.role === "user" && m.content.includes("original"));
+      if (prior) prior.content = "revised";
+    };
+    if (phase === "context_with_system") h.api.on(phase, edit);
+    createPiExtension({ compaction: "host", hostReplaysKept: () => true })(h.api);
+    if (phase === "context") h.api.on(phase, edit);
+    t.after(() => h.emit("session_shutdown"));
+    await h.emit("session_start");
+    const kept = await h.recordMessageEnd(user("original"));
+    const compactionEntry = h.appendCompaction({ summary: "summary", firstKeptEntryId: kept.id, tokensBefore: 100 });
+    await h.emit("session_compact", { compactionEntry });
+    await h.recordMessageEnd(user("next"));
+    assert.deepEqual(await h.emitContext(), []);
+    assert.equal(h.aborts, 1);
   });
-  assert.deepEqual(await h.emitContext(), []);
-  assert.equal(h.aborts, 1);
-});
+}
 
 test("a compactor that cancels, fails or is aborted leaves the context as it was", async () => {
   const abort = new AbortController();

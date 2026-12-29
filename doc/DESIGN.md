@@ -180,10 +180,10 @@ the core accepts (an oversized memory becomes an errored arrival). Pi's own chil
 owned by Pi and is outside this plugin boundary.
 
 In SDK mode Spine alone builds the folded conversation from the Pi branch.
-Load request-only filters after Spine. If the incoming messages already
+Load ordinary `context` filters after Spine. If the incoming messages already
 differ from Pi's projection, Spine aborts instead of undoing the change.
 See the [package guide](../packages/plugin/README.md#host-managed-compaction)
-for host-owned checkpoints and the limits of provider replay.
+for host-owned checkpoints, full-transcript filter order and provider replay.
 
 A co-loaded SpineTree L1
 artifact may select st mode at session startup instead; SDK tools are then hidden

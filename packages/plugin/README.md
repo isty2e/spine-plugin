@@ -328,21 +328,26 @@ export default createPiExtension({
 For Codex V2, use this fork's `packages/plugin/codex-v2.ts` before
 `@howaboua/pi-codex-provider`. It also sets `hostReplaysKept` to ask the
 provider whether it will replay its own window for the current request.
-Pi's `context` filters still see the folded conversation. Before the provider
-runs, Spine removes the retained copies in `context_with_system` to avoid
-sending them twice. Other routes still get the folded tail.
+Pi runs all `context` hooks first, then all `context_with_system` hooks.
+Load ordinary `context` filters **after** Spine. Load full-transcript
+`context_with_system` filters **before** Spine. Both then see the folded
+conversation, including the retained messages.
 
-A filter can change the new conversation. On a native replay route, changing
-the checkpoint or its retained prefix stops the request: the provider would
-otherwise send its original snapshot. Pi filters see the Pi view, not the
-contents of an opaque provider checkpoint.
+On a native replay route, Spine checks the result at its `context_with_system`
+hook. A filter can change the new conversation, but changing the checkpoint
+or its retained prefix stops the request. Spine then drops the retained
+copies so the provider can supply its snapshot once. Reserve later hooks for
+the provider: a later `context_with_system` filter would miss those copies
+and could invalidate replay by changing the checkpoint. No Pi filter sees
+inside an opaque checkpoint.
 
 A native checkpoint is a snapshot. If a saved context edit changes or
 deletes a retained Pi message **after** the checkpoint, native replay would
 still send the old version. With Spine enabled, the wrapper stops requests
-and further compaction on that route. Branch before the checkpoint to
-make the change, or, if a portable summary is available, switch to a route
-that uses it and reload. Edits to newer messages work on either route.
+and further compaction on that route while the Pi messages differ. Undo
+the edit and reload, branch before the checkpoint, or, if a portable summary
+is available, switch to a route that uses it and reload. Edits to newer
+messages work on either route.
 
 A child started from the packaged extension file cannot receive the function; it
 uses `"host"`.
