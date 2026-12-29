@@ -328,12 +328,13 @@ function activatePiExtension(
     treeDisplay: new SpineTreeDisplay(),
     samplingLeaf: null,
   };
-  registerSpineTools(pi, slot, configToml, "direct");
+  const catalog = loadCanonicalSpineTools(configToml);
+  registerSpineTools(pi, slot, catalog, "direct");
   function expose(exposure: "direct" | "hidden") {
     // Pi refreshes the whole registry on re-registration. With --tools it
     // can reactivate unrelated allowlisted tools that were turned off.
     const before = new Set(pi.getActiveTools());
-    registerSpineTools(pi, slot, configToml, exposure);
+    registerSpineTools(pi, slot, catalog, exposure);
     const active = pi.getActiveTools();
     const selected = active.filter(name => before.has(name) || isSpineToolName(name));
     if (selected.length !== active.length) pi.setActiveTools(selected);
@@ -386,10 +387,10 @@ function activatePiExtension(
 function registerSpineTools(
   pi: ExtensionAPI,
   slot: MutableSessionSlot,
-  configToml: string,
+  catalog: ReturnType<typeof loadCanonicalSpineTools>,
   exposure: "direct" | "hidden",
 ): void {
-  for (const tool of loadCanonicalSpineTools(configToml)) {
+  for (const tool of catalog) {
     const name = tool.name;
     if (!isSpineToolName(name)) throw new Error(`unknown Spine tool ${name}`);
     if (name === "spine_spawn") {
