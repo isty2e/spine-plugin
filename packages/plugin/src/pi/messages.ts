@@ -47,6 +47,22 @@ export interface PiSpineProjectionDetails {
   nodeId: string;
   status?: string;
   renderer: "xml";
+  retained?: RetainedPosition;
+}
+
+interface RetainedPosition {
+  at: string;
+  coveredEntryIds: readonly string[];
+}
+
+export function retainProjection(message: PiAgentMessage, retained: RetainedPosition): PiAgentMessage {
+  if (!isPiSpineProjection(message)) throw new PiContextMaterializationError("Expected a Spine projection");
+  return { ...message, details: { ...message.details as PiSpineProjectionDetails, retained } };
+}
+
+export function retainedPosition(message: PiAgentMessage): RetainedPosition | undefined {
+  if (!isPiSpineProjection(message)) return undefined;
+  return (message.details as PiSpineProjectionDetails).retained;
 }
 
 export type PiAgentMessage =
@@ -195,18 +211,20 @@ function sourceCharacterContent(message: PiAgentMessage): string {
 
 interface BoundPiSource {
   message: PiAgentMessage;
-  entryId: string | null;
+  // Undefined while Pi is about to append the source; null for a fold with no Pi entry.
+  entryId: string | null | undefined;
 }
 
 export class PiSourceBindings {
   readonly #messages = new Map<string, BoundPiSource>();
 
-  bind(sourceId: EpochOrdinalId, message: PiAgentMessage, entryId: string | null = null): void {
+  bind(sourceId: EpochOrdinalId, message: PiAgentMessage, entryId?: string | null): void {
     const key = sourceIdKey(sourceId);
     if (this.#messages.has(key)) {
       throw new PiContextMaterializationError(`duplicate Pi source binding ${key}`);
     }
-    this.#messages.set(key, { message: structuredClone(message), entryId });
+    const positionOnly = entryId === null && retainedPosition(message) !== undefined;
+    this.#messages.set(key, { message: structuredClone(message), entryId: positionOnly ? null : entryId ?? undefined });
   }
 
   resolve(sourceId: EpochOrdinalId): PiAgentMessage {
@@ -214,7 +232,7 @@ export class PiSourceBindings {
   }
 
   entryId(sourceId: EpochOrdinalId): string | null {
-    return this.#require(sourceId).entryId;
+    return this.#require(sourceId).entryId ?? null;
   }
 
   /** Fill entry ids that were not known when the source was observed. Length must match. */
@@ -224,7 +242,7 @@ export class PiSourceBindings {
     for (let index = 0; index < records.length; index += 1) {
       const entryId = entryIds[index];
       const record = records[index]!;
-      if (record.entryId === null && typeof entryId === "string" && entryId.length > 0) {
+      if (record.entryId === undefined && typeof entryId === "string" && entryId.length > 0) {
         record.entryId = entryId;
       }
     }

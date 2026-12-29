@@ -44,6 +44,7 @@ function retainedStart(branch: readonly PiBranchEntry[], checkpoint: number): nu
 interface BranchView {
   readonly entries: readonly SessionEntry[];
   readonly sources: readonly PiReplaySource[];
+  readonly checkpointIndex: number;
 }
 
 type BranchReader = ExtensionContext["sessionManager"];
@@ -54,7 +55,7 @@ function readBranch(manager: BranchReader, mode: PiCompactionOwnership) {
   let checkpoint = entries.length - 1;
   while (checkpoint >= 0 && entries[checkpoint]!.type !== "compaction") checkpoint--;
   const start = checkpoint < 0 ? 0 : retainedStart(entries, checkpoint);
-  return { plan, view: { entries: entries.slice(start), sources: plan.sources } };
+  return { plan, view: { entries: entries.slice(start), sources: plan.sources, checkpointIndex: checkpoint - start } };
 }
 
 /** The current Pi projection window and durable Spine sources, scoped to one session. */
@@ -81,6 +82,7 @@ export class LivePiBranch {
       const offset = (this.view.sources.at(-1)?.boundary ?? -1) + 1;
       for (const source of sources) source.boundary += offset;
       this.view = {
+        checkpointIndex: this.view.checkpointIndex,
         entries: this.view.entries.concat(delta),
         sources: this.view.sources.concat(sources),
       };

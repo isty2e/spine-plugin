@@ -14,7 +14,8 @@ Load Spine before extensions that change Pi's `context` messages. Those
 extensions can then filter or edit the folded conversation. If the messages
 already differ from Pi's session history when Spine runs, Spine aborts the
 request rather than restoring content an earlier extension removed. Fix the
-load order and reload the extensions. Pi's saved context edits still apply.
+load order and reload the extensions. Spine folds Pi's saved context edits
+along with the messages they change.
 
 ## Browsing the tree
 
@@ -214,6 +215,14 @@ spawned children have not arrived, replaces `preparation.messagesToSummarize`
 projection, and returns `undefined`; during `session_compact`, it writes the
 anchored `spine.compact.v1` barrier against the persisted compaction entry.
 
+When a host checkpoint keeps part or all of a folded node, Spine keeps
+the folded messages on that side of the saved cut. Context edits to retained
+messages apply when Pi supplies that history. The session file keeps the
+original Pi entries.
+If there's no matching Spine record (for example, Pi compacted while Spine
+was off or stopped before Spine recorded the fold), Spine adopts Pi's own
+retained messages on recovery.
+
 Constraints in `"host"` mode:
 
 - Load Spine before any external compaction extension so Spine projects
@@ -302,14 +311,26 @@ const text = (content: string | readonly { type: string; text?: string }[]) =>
   typeof content === "string" ? content : content.map((part) => part.text ?? "").join("");
 ```
 
-This one hands the folded branch to a compactor that reads `event.branchEntries`,
-such as Codex V2 in `@howaboua/pi-codex-provider`, loaded after Spine:
+This one hands the folded branch to a compactor that reads `event.branchEntries`:
 
 ```ts
 export default createPiExtension({
   compaction: ({ event, branchEntries }) => { event.branchEntries = branchEntries; },
 });
 ```
+
+For Codex V2, use this fork's `packages/plugin/codex-v2.ts` before
+`@howaboua/pi-codex-provider`. It also sets `hostReplaysKept` to ask the
+provider whether it will replay its own window for the current request. If
+so, Spine sends the checkpoint and new conversation without repeating the
+messages the provider already kept. Other routes still get the folded tail.
+
+A native checkpoint is a snapshot. If a saved context edit changes or
+deletes a retained Pi message **after** the checkpoint, native replay would
+still send the old version. With Spine enabled, the wrapper stops requests
+and further compaction on that route. Branch before the checkpoint to
+make the change, or, if a portable summary is available, switch to a route
+that uses it and reload. Edits to newer messages work on either route.
 
 A child started from the packaged extension file cannot receive the function; it
 uses `"host"`.

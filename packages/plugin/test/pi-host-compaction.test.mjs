@@ -247,6 +247,9 @@ function createHarness(sessionId = "host-compact-session") {
     recordMessageEnd,
     runTurn,
     appendCompaction,
+    edit(target, replacement) {
+      appendToBranch({ type: "context_edit", targetId: target.id, replacement });
+    },
     get aborts() { return aborts; },
     get completeCalls() { return completeCalls; },
   };
@@ -1610,8 +1613,17 @@ test("the folded branch gives a compactor that reads entries what Pi's lists hol
       const h = await startWith(`branch-${next}-${isSplitTurn}`, ({ event, branchEntries }) => { event.branchEntries = branchEntries; });
       let seen;
       h.api.on("session_before_compact", (event) => { seen = event.branchEntries; });
-      await h.recordMessageEnd(user("Task 1"));
+      const first = await h.recordMessageEnd(user("Task 1"));
       await closedNode(h, "A", { next });
+      const note = await h.recordMessageEnd({ role: "custom", customType: "note", content: "old note", display: true, timestamp: 1 });
+      const deleted = await h.recordMessageEnd(user("discarded"));
+      h.edit(first, { content: "revised task" });
+      h.edit(note, { content: "revised note" });
+      h.edit(deleted, null);
+      if (next) {
+        const call = h.branch.find(e => e.message?.content?.[0]?.id === "A-c");
+        h.edit(call, { content: [{ type: "thinking", thinking: "old reasoning" }, ...call.message.content] });
+      }
       const user2 = await h.recordMessageEnd(user("Task 2"));
       await h.runTurn([{ id: "z", name: "read", input: { path: "z" }, result: "LATER" }]);
       const cut = isSplitTurn ? h.branch.find((e) => JSON.stringify(e).includes('"id":"z"')).id : user2.id;
@@ -1624,6 +1636,9 @@ test("the folded branch gives a compactor that reads entries what Pi's lists hol
       assert.deepEqual(text(before), text([...event.preparation.messagesToSummarize, ...event.preparation.turnPrefixMessages]));
       assert.match(JSON.stringify(before), /<spine_memory node_id=[^]*MEM_A/);
       assert.equal(JSON.stringify(before).includes("RAW_A"), false);
+      const direct = JSON.stringify(seen.flatMap(sessionEntryToContextMessages));
+      assert.match(direct, /\[U1\][^]*revised task[^]*revised note/);
+      assert.doesNotMatch(direct, /discarded|old note|old reasoning/);
       assert.deepEqual(seen.map((e) => e.parentId), [null, ...seen.slice(0, -1).map((e) => e.id)]);
       const kept = (list) => list.slice(list.findIndex((e) => e.id === cut)).map((e) => e.id);
       assert.deepEqual(kept(seen), kept(raw));
@@ -1653,6 +1668,88 @@ test("a node closed in the part Pi keeps, or around the cut, is folded in the br
     assert.deepEqual(h.branch, raw, "the session itself is unchanged");
     await h.emit("session_shutdown");
   }
+});
+
+test("host checkpoints keep folded memory at the committed cut across edits, reload and another compaction", async (t) => {
+  for (const cut of ["whole", "inside", "at-open", "next"]) {
+    const views = [];
+    let keep;
+    const h = await startWith("persist-fold-" + cut, view => {
+      views.push(view);
+      return { compaction: { summary: "Checkpoint " + views.length, firstKeptEntryId: keep, tokensBefore: 10 } };
+    });
+    t.after(() => h.emit("session_shutdown"));
+    await h.recordMessageEnd(user("Task 1"));
+    await closedNode(h, "A");
+    const user2 = await h.recordMessageEnd(user("Task 2"));
+    await closedNode(h, "B", { next: cut === "next" });
+    const user3 = await h.recordMessageEnd(user("Task 3"));
+    const request = name => h.branch.find(e => e.message?.content?.[0]?.type === "toolCall"
+      && e.message.content[0].id === name).id;
+    keep = cut === "inside" ? request("B-r") : cut === "at-open" ? request("B-o") : user2.id;
+    // The custom host keeps more than the preparation proposed.
+    await compactAt(h, user3.id);
+    const check = messages => {
+      const body = messages.map(m => m.content ?? m.summary);
+      const text = JSON.stringify(body);
+      assert.doesNotMatch(text, /RAW_|MEM_A|Task 1/);
+      assert.match(text, /MEM_B[^]*REPLY_B[^]*Task 3/);
+      assert.equal(body.filter(s => typeof s === "string" && s.includes("MEM_B")).length, 1);
+    };
+    const live = await h.runTurn([], "ok");
+    check(live);
+    assert.equal(live[0].summary, "Checkpoint 1");
+    assert.match(JSON.stringify(buildSessionProjection(h.branch).messages), /RAW_B/);
+    h.edit(user3, { content: "Task 3 edited" });
+    await h.emit("session_start", { reason: "reload" });
+    const reopened = await h.runTurn([], "reloaded");
+    check(reopened);
+    assert.ok(reopened.some(m => m.content === "Task 3 edited"));
+    await compactAt(h, keep);
+    assert.equal(views.length, 2);
+    check(views[1].messages.map(m => m.message));
+    check(buildSessionProjection(views[1].branchEntries).messages);
+    const again = await h.runTurn([], "done");
+    check(again);
+    assert.equal(again[0].summary, "Checkpoint 2");
+    assert.equal(h.aborts, 0);
+  }
+});
+
+test("a provider replaying the retained window gets the checkpoint and only the new conversation", async (t) => {
+  const h = createHarness();
+  let replays = false;
+  let checkpoint;
+  createPiExtension({
+    compaction: "host",
+    async hostReplaysKept(entry) {
+      assert.equal(entry.id, checkpoint.id);
+      return replays;
+    },
+  })(h.api);
+  t.after(() => h.emit("session_shutdown"));
+  await h.emit("session_start");
+  const kept = await h.recordMessageEnd(user("retained"));
+  await closedNode(h, "A");
+  checkpoint = h.appendCompaction({ summary: "portable", firstKeptEntryId: kept.id, tokensBefore: 100 });
+  await h.emit("session_compact", { compactionEntry: checkpoint });
+  const question = await h.recordMessageEnd(user("draft"));
+  h.edit(question, { content: "new question" });
+  replays = true;
+  const replayed = await h.runTurn([], "new reply");
+  assert.deepEqual(replayed.map(m => m.role), ["compactionSummary", "user"]);
+  assert.match(replayed[1].content, /new question/);
+  h.edit(kept, { content: "revised retained" });
+  replays = false;
+  const portable = JSON.stringify(await h.emitContext());
+  assert.match(portable, /portable[^]*revised retained[^]*MEM_A[^]*new question[^]*new reply/);
+  assert.doesNotMatch(portable, /RAW_A/);
+  assert.equal(h.aborts, 0);
+
+  replays = true;
+  assert.deepEqual((await compactAt(h, question.id)).result, { cancel: true });
+  assert.deepEqual(await h.emitContext(), []);
+  assert.equal(h.aborts, 1);
 });
 
 test("a compactor that cancels, fails or is aborted leaves the context as it was", async () => {
