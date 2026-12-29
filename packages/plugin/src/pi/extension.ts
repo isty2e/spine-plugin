@@ -232,6 +232,7 @@ interface PendingSpineCompaction {
   readonly summary: string;
   readonly firstKeptEntryId: string | undefined;
   readonly tokensBefore: number;
+  readonly removeAbortListener: () => void;
 }
 
 interface ActivePiSession {
@@ -251,7 +252,6 @@ interface MutableSessionSlot {
   fault: unknown;
   notified: boolean;
   pendingSpineCompaction: PendingSpineCompaction | null;
-  compactionAbortCleanup: (() => void) | null;
   treeDisplay: SpineTreeDisplay;
   samplingLeaf: string | null;
 }
@@ -325,7 +325,6 @@ function activatePiExtension(
     fault: null,
     notified: false,
     pendingSpineCompaction: null,
-    compactionAbortCleanup: null,
     treeDisplay: new SpineTreeDisplay(),
     samplingLeaf: null,
   };
@@ -547,11 +546,16 @@ function missingSwitchTools(saved: ReturnType<typeof branchSwitch>, active: read
   return saved.tools.filter(name => !active.includes(name));
 }
 
+function takePendingCompaction(slot: MutableSessionSlot): PendingSpineCompaction | null {
+  const pending = slot.pendingSpineCompaction;
+  slot.pendingSpineCompaction = null;
+  pending?.removeAbortListener();
+  return pending;
+}
+
 function releaseSession(slot: MutableSessionSlot): void {
   slot.generation += 1;
-  slot.pendingSpineCompaction = null;
-  slot.compactionAbortCleanup?.();
-  slot.compactionAbortCleanup = null;
+  takePendingCompaction(slot);
   slot.samplingLeaf = null;
   disposeCurrent(slot);
   slot.initialization = null;
@@ -943,6 +947,13 @@ function registerLifecycleHandlers(
       renderSpineTree(ctx, slot, await requireSession(slot));
     });
   });
+
+  function failPendingCompaction(ctx: ExtensionContext, hook: string): void {
+    if (!takePendingCompaction(slot)) return;
+    faultAndAbort(pi, slot, ctx, { hook, stage: "post_compact_abort" },
+      new Error("Pi did not acknowledge the completed Spine compaction"));
+  }
+
   pi.on(
     "session_before_compact",
     async (
@@ -1009,34 +1020,34 @@ function registerLifecycleHandlers(
       assertCompactionBranch(branchEntries, ctx);
       const barrier = buildCompactBarrier(source, replacementMessages.length);
       await session.lifecycle.compact(barrier, replacementMessages, [null, ...retained.entryIds]);
+      if (slot.current !== session) return { cancel: true };
+      const onAbort = () => failPendingCompaction(ctx, "session_before_compact");
       slot.pendingSpineCompaction = {
         summary: compaction.summary,
         firstKeptEntryId: retained.firstKeptEntryId,
         tokensBefore: event.preparation.tokensBefore,
+        removeAbortListener: () => event.signal.removeEventListener("abort", onAbort),
       };
       renderSpineTree(ctx, slot, session);
-      const onAbort = () => {
-        if (slot.pendingSpineCompaction === null) return;
-        slot.pendingSpineCompaction = null;
-        slot.compactionAbortCleanup = null;
-        faultAndAbort(pi, slot, ctx, { hook: "session_before_compact", stage: "post_compact_abort" }, new Error("Pi compaction aborted after Spine compact completed"));
-      };
       event.signal.addEventListener("abort", onAbort, { once: true });
-      slot.compactionAbortCleanup = () => event.signal.removeEventListener("abort", onAbort);
       if (event.signal.aborted) {
         onAbort();
         return { cancel: true };
       }
       return { compaction };
     } catch (cause) {
-      if (slot.pendingSpineCompaction === null && isPiCompactionHostAbort(event, cause)) {
+      if (slot.current !== session) return { cancel: true };
+      if (!takePendingCompaction(slot) && session.lifecycle.fault === null && isPiCompactionHostAbort(event, cause)) {
         return { cancel: true };
       }
       faultAndAbort(pi, slot, ctx, { hook: "session_before_compact", stage: "compact" }, cause);
       return { cancel: true };
     }
   });
-  pi.on("session_compact_failed", () => { compacting = false; });
+  pi.on("session_compact_failed", (_event, ctx) => {
+    compacting = false;
+    failPendingCompaction(ctx, "session_compact_failed");
+  });
   pi.on("session_compact", async (event: SessionCompactEvent, ctx: ExtensionContext) => {
     compacting = false;
     if (slot.mode !== "sdk") return;
@@ -1063,11 +1074,8 @@ function registerLifecycleHandlers(
       });
       return;
     }
-    if (slot.pendingSpineCompaction !== null) {
-      const expected = slot.pendingSpineCompaction;
-      slot.pendingSpineCompaction = null;
-      slot.compactionAbortCleanup?.();
-      slot.compactionAbortCleanup = null;
+    const expected = takePendingCompaction(slot);
+    if (expected !== null) {
       const mismatch = spineCompactionMismatch(expected, event, ctx.sessionManager.getBranch());
       if (mismatch !== null) {
         faultAndAbort(pi, slot, ctx, { hook: "session_compact", stage: "validate_interception" }, new Error(mismatch));

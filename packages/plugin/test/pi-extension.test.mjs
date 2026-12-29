@@ -2188,36 +2188,47 @@ test("Spine compaction before a retried response keeps the turn being retried", 
   assert.deepEqual(compact.data.replacementEntryIds, [null, "u2"]);
 });
 
-test("Pi compact abort after Spine completion faults the live session", async () => {
-  const pi = mockPi();
-  const ctx = extensionContext();
-  const kept = user("keep this recent request");
-  const entry = { type: "message", id: "kept-1", parentId: null, timestamp: "1", message: kept };
-  const signal = new AbortController();
-  ctx.context.model = { provider: "test", id: "test-model" };
-  ctx.context.modelRegistry = {
-    async complete() { return { content: [{ type: "text", text: "summary" }] }; },
-  };
-  ctx.context.sessionManager.getBranch = () => [entry];
-  createPiExtension()(pi.api);
-  await pi.emit("session_start", { type: "session_start", reason: "new" }, ctx.context);
-  await pi.emit(
-    "session_before_compact",
-    {
-      type: "session_before_compact",
-      preparation: { firstKeptEntryId: "kept-1", messagesToSummarize: [kept], turnPrefixMessages: [], tokensBefore: 1, settings: { enabled: true, reserveTokens: 16384, keepRecentTokens: 20000 } },
-      branchEntries: [entry],
-      signal: signal.signal,
-      reason: "manual",
-      willRetry: false,
-    },
-    ctx.context,
-  );
-  signal.abort();
-  assert.equal(ctx.aborts, 1);
-  await pi.emit("session_compact", { type: "session_compact", compactionEntry: {}, fromExtension: true, reason: "manual", willRetry: false }, ctx.context);
-  assert.equal(ctx.aborts, 1);
-});
+for (const first of ["signal", "session_compact_failed"]) {
+  test(`Pi compact failure after Spine completion faults the live session once (${first} first)`, async () => {
+    const pi = mockPi();
+    const ctx = extensionContext();
+    const kept = user("keep this recent request");
+    const entry = { type: "message", id: "kept-1", parentId: null, timestamp: "1", message: kept };
+    const signal = new AbortController();
+    ctx.context.model = { provider: "test", id: "test-model" };
+    ctx.context.modelRegistry = {
+      async complete() { return { content: [{ type: "text", text: "summary" }] }; },
+    };
+    ctx.context.sessionManager.getBranch = () => [entry];
+    createPiExtension()(pi.api);
+    await pi.emit("session_start", { type: "session_start", reason: "new" }, ctx.context);
+    const result = await pi.emit(
+      "session_before_compact",
+      {
+        type: "session_before_compact",
+        preparation: { firstKeptEntryId: "kept-1", messagesToSummarize: [kept], turnPrefixMessages: [], tokensBefore: 1, settings: { enabled: true, reserveTokens: 16384, keepRecentTokens: 20000 } },
+        branchEntries: [entry],
+        signal: signal.signal,
+        reason: "manual",
+        willRetry: false,
+      },
+      ctx.context,
+    );
+    assert.equal(result.compaction.summary, "summary");
+    const fail = () => pi.emit("session_compact_failed", {
+      type: "session_compact_failed", reason: "manual", aborted: true, willRetry: false, fromExtension: false,
+    }, ctx.context);
+    if (first === "signal") signal.abort();
+    else await fail();
+    assert.equal(ctx.aborts, 1);
+    await assert.rejects(pi.emit("before_agent_start", {}, ctx.context), /faulted/);
+
+    if (first === "signal") await fail();
+    else signal.abort();
+    await pi.emit("session_compact", { type: "session_compact", compactionEntry: {}, fromExtension: true, reason: "manual", willRetry: false }, ctx.context);
+    assert.equal(ctx.aborts, 1);
+  });
+}
 
 test("Pi compact abort before Spine compact cancels without latching a fault", async () => {
   const pi = mockPi();
@@ -2246,6 +2257,9 @@ test("Pi compact abort before Spine compact cancels without latching a fault", a
     ctx.context,
   );
   assert.deepEqual(result, { cancel: true });
+  await pi.emit("session_compact_failed", {
+    type: "session_compact_failed", reason: "manual", aborted: true, willRetry: false, fromExtension: false,
+  }, ctx.context);
   assert.equal(ctx.aborts, 0);
   assert.deepEqual(ctx.notifications, []);
   assert.equal(pi.entries.filter((item) => item.customType === "spine.compact.v1").length, 0);
