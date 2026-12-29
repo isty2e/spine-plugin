@@ -327,9 +327,15 @@ export default createPiExtension({
 
 For Codex V2, use this fork's `packages/plugin/codex-v2.ts` before
 `@howaboua/pi-codex-provider`. It also sets `hostReplaysKept` to ask the
-provider whether it will replay its own window for the current request. If
-so, Spine sends the checkpoint and new conversation without repeating the
-messages the provider already kept. Other routes still get the folded tail.
+provider whether it will replay its own window for the current request.
+Pi's `context` filters still see the folded conversation. Before the provider
+runs, Spine removes the retained copies in `context_with_system` to avoid
+sending them twice. Other routes still get the folded tail.
+
+A filter can change the new conversation. On a native replay route, changing
+the checkpoint or its retained prefix stops the request: the provider would
+otherwise send its original snapshot. Pi filters see the Pi view, not the
+contents of an opaque provider checkpoint.
 
 A native checkpoint is a snapshot. If a saved context edit changes or
 deletes a retained Pi message **after** the checkpoint, native replay would

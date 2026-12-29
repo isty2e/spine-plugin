@@ -167,6 +167,10 @@ function createHarness(sessionId = "host-compact-session") {
         messages = structuredClone(r.messages);
       }
     }
+    for (const fn of handlers.get("context_with_system") ?? []) {
+      const result = await fn({ type: "context_with_system", messages }, ctx);
+      messages = result?.messages ?? messages;
+    }
     return messages;
   }
 
@@ -1753,18 +1757,42 @@ test("a provider replaying the retained window gets the checkpoint and only the 
   const question = await h.recordMessageEnd(user("draft"));
   h.edit(question, { content: "new question" });
   replays = true;
+  let seen;
+  h.api.on("context", ({ messages }) => {
+    seen = JSON.stringify(messages);
+    return { messages: messages.map(m => m.role === "user" && m.content.includes("new question")
+      ? { ...m, content: "filtered question" } : m) };
+  });
   const replayed = await h.runTurn([], "new reply");
   assert.deepEqual(replayed.map(m => m.role), ["compactionSummary", "user"]);
-  assert.match(replayed[1].content, /new question/);
+  assert.match(seen, /retained[^]*MEM_A/);
+  assert.match(replayed[1].content, /filtered question/);
   h.edit(kept, { content: "revised retained" });
   replays = false;
   const portable = JSON.stringify(await h.emitContext());
-  assert.match(portable, /portable[^]*revised retained[^]*MEM_A[^]*new question[^]*new reply/);
+  assert.match(portable, /portable[^]*revised retained[^]*MEM_A[^]*filtered question[^]*new reply/);
   assert.doesNotMatch(portable, /RAW_A/);
   assert.equal(h.aborts, 0);
 
   replays = true;
   assert.deepEqual((await compactAt(h, question.id)).result, { cancel: true });
+  assert.deepEqual(await h.emitContext(), []);
+  assert.equal(h.aborts, 1);
+});
+
+test("a request filter cannot silently edit a fixed provider snapshot", async (t) => {
+  const h = createHarness();
+  createPiExtension({ compaction: "host", hostReplaysKept: () => true })(h.api);
+  t.after(() => h.emit("session_shutdown"));
+  await h.emit("session_start");
+  const kept = await h.recordMessageEnd(user("original"));
+  const compactionEntry = h.appendCompaction({ summary: "summary", firstKeptEntryId: kept.id, tokensBefore: 100 });
+  await h.emit("session_compact", { compactionEntry });
+  await h.recordMessageEnd(user("next"));
+  h.api.on("context", ({ messages }) => {
+    const prior = messages.find(m => m.role === "user" && m.content.includes("original"));
+    if (prior) prior.content = "revised";
+  });
   assert.deepEqual(await h.emitContext(), []);
   assert.equal(h.aborts, 1);
 });

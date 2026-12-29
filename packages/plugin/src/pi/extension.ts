@@ -787,6 +787,10 @@ function registerLifecycleHandlers(
       await session.lifecycle.observeMessage(event.message as PiAgentMessage);
     });
   });
+
+  // Pi uses one ExtensionContext for both phases of each request. Let normal
+  // context filters see the folded history before the provider takes it over.
+  const replayPrefixes = new WeakMap<ExtensionContext, PiAgentMessage[]>();
   pi.on("context", async (event, ctx): Promise<{ messages?: ContextEvent["messages"] }> => {
     if (slot.mode !== "sdk") return {};
     try {
@@ -796,16 +800,10 @@ function registerLifecycleHandlers(
       assertCurrentSession(slot, session);
       const branch = session.branch.read();
       const cells = materializeFromBranch(session.latestContext, session.bindings, branch, event);
-      let visible = cells;
-      if (options.hostReplaysKept && getCompactionMode() === "host") {
-        const replayed = await replayedEntries(branch, ctx);
-        assertCurrentSession(slot, session);
-        if (replayed) {
-          visible = cells.filter(({ entryId, message }) =>
-            entryId === null ? !retainedPosition(message) : !replayed.has(entryId));
-        }
-      }
-      const messages = visible.map(item => item.message);
+      const replayed = options.hostReplaysKept && getCompactionMode() === "host"
+        ? await replayedEntries(branch, ctx) : undefined;
+      assertCurrentSession(slot, session);
+      const messages = cells.map(item => item.message);
       // Pi calls the context hook exactly once per agent-loop model request, and every
       // such request ends in turn_end, so the hook opens the sampling. Provider
       // requests are not samplings: Pi's cache warmer replays the last one through
@@ -815,6 +813,11 @@ function registerLifecycleHandlers(
       slot.samplingLeaf = branch.entries.at(-1)?.id ?? null;
       await session.lifecycle.beginSampling();
       renderSpineTree(ctx, slot, session);
+      if (replayed) {
+        const prefix = cells.filter(({ entryId, message }) => message.role === "compactionSummary" ||
+          (entryId === null ? retainedPosition(message) !== undefined : replayed.has(entryId)));
+        replayPrefixes.set(ctx, prefix.map(item => item.message));
+      }
       return {
         messages: structuredClone(messages) as unknown as ContextEvent["messages"],
       };
@@ -825,6 +828,27 @@ function registerLifecycleHandlers(
       return { messages: [] };
     }
   });
+  if (options.hostReplaysKept) pi.on("context_with_system", (event, ctx) => {
+    const prefix = replayPrefixes.get(ctx);
+    if (!prefix) return;
+    replayPrefixes.delete(ctx);
+    // Preserve the checkpoint and system messages. Only the unchanged Pi
+    // copies after the checkpoint can be replaced by the provider's snapshot.
+    let seen = 0;
+    const messages: ContextEvent["messages"] = [];
+    for (const message of event.messages) {
+      if (message.role !== "system" && seen < prefix.length) {
+        if (!matchesPiCopy(prefix[seen], message)) break;
+        if (seen++ > 0) continue;
+      }
+      messages.push(message);
+    }
+    if (seen === prefix.length && prefix[0]?.role === "compactionSummary") return { messages };
+    faultAndAbort(pi, slot, ctx, { hook: "context_with_system", stage: "native_replay" },
+      new PiContextConflict("A context filter changed the checkpoint or retained messages. Native replay cannot apply this change. Use a portable summary or branch before compaction."));
+    return { messages: event.messages.filter(message => message.role === "system") };
+  });
+
   pi.on("agent_settled", async (event, ctx) => {
     if (slot.mode !== "sdk" || slot.current === null) return;
     const { children, latestContext } = slot.current;
@@ -1253,6 +1277,11 @@ function materializeCellsFromBranch(
 
 class PiContextConflict extends Error {}
 
+// Pi structured-clones the hook input (e.g. Buffer becomes Uint8Array).
+function matchesPiCopy(message: unknown, incoming: unknown): boolean {
+  return isDeepStrictEqual(message, incoming) || isDeepStrictEqual(structuredClone(message), incoming);
+}
+
 function materializeFromBranch(
   publication: PublishedContext,
   bindings: PiSourceBindings,
@@ -1265,10 +1294,7 @@ function materializeFromBranch(
     // over a changed list could silently undo a deletion or a redaction.
     const expected = projection.messages.filter(message => !isPiHostSystemMessage(message));
     const incoming = request.messages;
-    if (incoming.length !== expected.length || expected.some((message, i) =>
-      !isDeepStrictEqual(message, incoming[i]) &&
-      // Pi structured-clones the hook input (e.g. Buffer becomes Uint8Array).
-      !isDeepStrictEqual(structuredClone(message), incoming[i]))) {
+    if (incoming.length !== expected.length || expected.some((message, i) => !matchesPiCopy(message, incoming[i]))) {
       throw new PiContextConflict("Pi context changed before Spine could fold it. Load Spine before other context transformers and reload.");
     }
   }
