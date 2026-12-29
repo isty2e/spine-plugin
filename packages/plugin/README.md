@@ -10,6 +10,12 @@ pi install npm:@spinejit/pi-spinejit
 Developed and tested against Pi `1.1.0`. The last state developed
 against Pi 0.87.1 is tagged `pi-0.87-final`.
 
+Load Spine before extensions that change Pi's `context` messages. Those
+extensions can then filter or edit the folded conversation. If the messages
+already differ from Pi's session history when Spine runs, Spine aborts the
+request rather than restoring content an earlier extension removed. Fix the
+load order and reload the extensions. Pi's saved context edits still apply.
+
 ## Browsing the tree
 
 In this fork, the live tree above the input is hidden by default. Use
@@ -212,9 +218,7 @@ Constraints in `"host"` mode:
 
 - Load Spine before any external compaction extension so Spine projects
   `session_before_compact` inputs and task-tree context before the external
-  extension transforms the leading checkpoint; an upstream `context` handler
-  modifying or removing the leading checkpoint before Spine runs faults the
-  session.
+  extension transforms the leading checkpoint.
 - In-place `session_before_compact` projection relies on Pi passing the same
   `preparation` object through the hook chain and into built-in `compact()`.
 - Host-compacted sessions cannot be reopened in default `"spine"` mode;
