@@ -1750,7 +1750,8 @@ test("host checkpoints keep folded memory at the committed cut across edits, rel
     const user3 = await h.recordMessageEnd(user("Task 3"));
     const request = name => h.branch.find(e => e.message?.content?.[0]?.type === "toolCall"
       && e.message.content[0].id === name).id;
-    keep = cut === "inside" ? request("B-r") : cut === "at-open" ? request("B-o") : user2.id;
+    const callAtCut = { inside: "B-r", "at-open": "B-o", next: "B-c" }[cut];
+    keep = callAtCut ? request(callAtCut) : user2.id;
     const reply = h.branch.find(e => e.message?.content?.[0]?.text === "REPLY_B");
     h.edit(reply, { content: [{ type: "thinking", thinking: "old reasoning" }, ...reply.message.content] });
     // The custom host keeps more than the preparation proposed.
@@ -1765,7 +1766,7 @@ test("host checkpoints keep folded memory at the committed cut across edits, rel
     const live = await h.runTurn([], "ok");
     check(live);
     assert.equal(live[0].summary, "Checkpoint 1");
-    assert.match(JSON.stringify(buildSessionProjection(h.branch).messages), /RAW_B/);
+    assert.equal(JSON.stringify(buildSessionProjection(h.branch).messages).includes("RAW_B"), cut !== "next");
     h.edit(user3, { content: "Task 3 edited" });
     h.edit(reply, { content: [{ type: "text", text: "REPLY_B revised", textSignature: "old signature" }] });
     await h.emit("session_start", { reason: "reload" });
@@ -1797,9 +1798,17 @@ test("a later Pi edit can restore a retained source but not the inside of a fold
   const call = h.branch.find(e => e.message?.content?.[0]?.id === "B-c");
   const result = h.branch.find(e => e.message?.toolCallId === "B-c");
   const hidden = h.branch.find(e => e.message?.toolName === "read");
+  const note = await h.recordMessageEnd({
+    role: "custom", customType: "note", display: true, timestamp: 5,
+    content: "old note", details: { body: "large hidden attachment" },
+  });
+  result.message.details = { diff: "deleted patch" };
   const later = await h.recordMessageEnd(user("later"));
-  for (const entry of [task, call, result, hidden]) h.edit(entry, null);
+  for (const entry of [task, call, result, hidden, note]) h.edit(entry, null);
   await compactAt(h, later.id);
+  const saved = h.branch.findLast(e => e.customType === "spine.compact.v1").data.replacementMessages;
+  assert.doesNotMatch(JSON.stringify(saved), /large hidden attachment|deleted patch|old note|old task/);
+  await h.emit("session_start", { reason: "reload" });
   const omitted = await h.runTurn([], "answer");
   assert.doesNotMatch(JSON.stringify(omitted), /old task|B-c|RAW_B/);
 
@@ -1807,10 +1816,13 @@ test("a later Pi edit can restore a retained source but not the inside of a fold
   h.edit(call, { content: [{ type: "thinking", thinking: "old reasoning" }, ...call.message.content] });
   h.edit(result, { content: "restored result" });
   h.edit(hidden, { content: "still hidden" });
+  h.edit(note, { content: "revised note" });
   const check = messages => {
     const text = JSON.stringify(messages);
     assert.match(text, /restored task[^]*MEM_B[^]*B-c[^]*restored result[^]*later/);
     assert.doesNotMatch(text, /still hidden|old reasoning|old task/);
+    assert.match(text, /revised note/);
+    assert.deepEqual(messages.find(m => m.customType === "note").details, note.details);
   };
   check(await h.runTurn([], "restored"));
   await h.emit("session_start", { reason: "reload" });

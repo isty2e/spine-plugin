@@ -1273,22 +1273,23 @@ function observePersistedPiSources(session: ActivePiSession): Promise<void> {
   return session.lifecycle.observePersistedSources(session.branch.read().sources);
 }
 
+function branchMessages(entries: readonly ProjectedSessionEntry[]) {
+  const messages = new Map<string, PiAgentMessage[]>();
+  for (const { sourceEntry, messages: visible } of entries) {
+    messages.set(sourceEntry.id, visible.filter(m => !isPiHostSystemMessage(m)) as PiAgentMessage[]);
+  }
+  return messages;
+}
+
 // Host edits can change the rendered view without changing the core plan.
 // Bind entry ids and project that view from one synchronous branch snapshot.
 function materializeCellsFromBranch(
   publication: PublishedContext,
   bindings: PiSourceBindings,
-  entries: readonly ProjectedSessionEntry[],
+  projectedMessages: ReadonlyMap<string, PiAgentMessage[]>,
   sources: readonly PiReplaySource[] | null,
 ): MaterializedPiContextCell[] {
   if (sources) bindings.assignEntryIds(sources.map(source => source.entryId));
-  const projectedMessages = new Map<string, PiAgentMessage[]>();
-  for (const entry of entries) {
-    projectedMessages.set(
-      entry.sourceEntry.id,
-      entry.messages.filter((message) => !isPiHostSystemMessage(message)) as PiAgentMessage[],
-    );
-  }
   return materializePiContextCells(publication, bindings, { projectedMessages });
 }
 
@@ -1315,7 +1316,7 @@ function materializeFromBranch(
       throw new PiContextConflict("Pi context changed before Spine could fold it. Load Spine before other context transformers and reload.");
     }
   }
-  return materializeCellsFromBranch(publication, bindings, projection.entries, sources);
+  return materializeCellsFromBranch(publication, bindings, branchMessages(projection.entries), sources);
 }
 
 async function initializeSession(
@@ -1977,8 +1978,9 @@ function placeMessages(
   session: ActivePiSession,
   entries: readonly ProjectedSessionEntry[],
   sources: readonly PiReplaySource[],
+  byEntry = branchMessages(entries),
 ): PlacedMessage[] {
-  const cells = materializeCellsFromBranch(session.latestContext, session.bindings, entries, sources);
+  const cells = materializeCellsFromBranch(session.latestContext, session.bindings, byEntry, sources);
   const locate = indexCompactionSources(sources, entries, cells, session.latestContext.projection);
   const placed: PlacedMessage[] = [];
   const checkpoint = entries[0]?.sourceEntry.type === "compaction";
@@ -2190,6 +2192,26 @@ function findLatestUnanchoredCompactionIndex(branch: readonly SessionEntry[]): n
   return -1;
 }
 
+// Reserve an editable position without copying content, attachments or
+// diagnostics. In particular, a deleted custom message is not a live arrival.
+function omittedPosition(source: SessionEntry): PiAgentMessage | undefined {
+  if (source.type === "custom_message") {
+    return { role: "custom", customType: "spine.omitted", display: false, content: [], timestamp: 0 };
+  }
+  if (source.type !== "message") return;
+  const message = source.message;
+  switch (message.role) {
+    case "user":
+      return { role: "user", content: [], timestamp: message.timestamp };
+    case "assistant":
+      return { role: "assistant", content: [], api: message.api, timestamp: message.timestamp };
+    case "toolResult": {
+      const { toolCallId, toolName, isError, timestamp } = message;
+      return { role: "toolResult", content: [], toolCallId, toolName, isError, timestamp };
+    }
+  }
+}
+
 function hostCompactionReplacements(
   session: ActivePiSession,
   before: SessionEntry[],
@@ -2208,27 +2230,23 @@ function hostCompactionReplacements(
 
   // Use Pi's actual retained range, not the cut proposed before the host ran.
   const kept = new Set(committed.slice(1).map(entry => entry.sourceEntry.id));
-  const previous = buildSessionProjection(before).entries.map(entry => {
-    const source = entry.sourceEntry;
-    if (entry.messages.length || (source.type !== "message" && source.type !== "custom_message")) return entry;
-    // A Pi edit hides the contents, not the source. Keep a place for a later
-    // edit without copying the removed text into Spine's checkpoint. The
-    // core plan still decides which sources survive a fold.
-    const messages = sessionEntryToContextMessages(source).map(message => ({ ...message, content: [] }));
-    return { sourceEntry: source, messages };
-  });
-  for (const { pos, item, withoutReasoning } of placeMessages(session, previous, sources)) {
-    const { sourceEntry, messages: raw } = previous[pos]!;
-    const at = sourceEntry.id;
+  const previous = buildSessionProjection(before).entries;
+  const byEntry = branchMessages(previous);
+  for (const { sourceEntry, messages } of previous) {
+    if (messages.length || !kept.has(sourceEntry.id)) continue;
+    const position = omittedPosition(sourceEntry);
+    if (position) byEntry.set(sourceEntry.id, [position]);
+  }
+  for (const { pos, item, withoutReasoning } of placeMessages(session, previous, sources, byEntry)) {
+    const at = previous[pos]!.sourceEntry.id;
     if (!kept.has(at) || item.message.role === "compactionSummary") continue;
     if ("entryId" in item) {
       // Carry the editable original, without the previous epoch's user labels.
-      for (const message of raw) {
-        if (isPiHostSystemMessage(message)) continue;
+      for (const message of byEntry.get(at)!) {
         // Unlike user anchors, the old reasoning stays invalid across epochs.
         messages.push(withoutReasoning && message.role === "assistant"
-          ? { ...message, spineWithoutReasoning: true } as PiAgentMessage
-          : message as PiAgentMessage);
+          ? { ...message, spineWithoutReasoning: true }
+          : message);
         entryIds.push(item.entryId);
       }
     } else {
