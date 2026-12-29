@@ -246,15 +246,21 @@ created while Spine was off. Pi remembers the switch on that branch across
 restarts. The default Spine-owned compactor and Spawn children do not support
 switching.
 
+When you navigate the tree, Spine follows the branch's recorded tool list.
+If the list has no Spine tools (including on branches created without Spine),
+run `/spine on` to request them. Before the first recorded prompt, Pi's
+initial selection applies. A more recent `/spine on` takes precedence until
+Pi records the next tool list.
+
 When you reopen a session, Pi selects the individual tools. If you quit
 immediately after `/spine on`, Pi may still have the previous tool list.
 Spine lists any missing tools from that switch. Run `/spine on` to request
 them again without turning off other active tools. Pi's allowlist and
 exclusions still apply. Use `/spine` to check the result.
 
-In Pi 1.1, switching branches with a `--tools` allowlist can drop pending
-MCP tools if Pi reactivates an unrelated tool and Spine has to deselect it.
-Pi 1.11 preserves the pending tools in this case.
+In Pi 1.1, deactivating a tool during branch restoration can also drop MCP
+tools still waiting to register. Pi 1.11 preserves pending tools when Spine
+removes tools that registration activated outside the recorded selection.
 
 ### Your own compaction (experimental)
 

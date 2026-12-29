@@ -641,12 +641,16 @@ function registerLifecycleHandlers(
         // selection. On startup Pi's loadout includes this run's CLI choices.
         if (hook === "session_tree" && saved && !saved.laterSystemMessage) {
           setSpineTools(saved.tools);
-        } else if (hidden) {
-          // Re-registering a hidden tool must not undo a recorded removal.
-          // Pi activates newly registered tools the branch has never mentioned.
-          const { removed } = piToolState(branch);
-          const active = activeSpineTools();
-          if (active.some(name => removed.has(name))) setSpineTools(active.filter(name => !removed.has(name)));
+        } else if (hook === "session_tree" || hidden) {
+          // A recorded Pi loadout is complete even when it includes no
+          // Spine tools. A branch without a loadout keeps Pi's defaults.
+          const { tools, recorded } = piToolState(branch);
+          if (recorded) {
+            const selected = tools.map(tool => tool.name).filter(isSpineToolName);
+            const active = activeSpineTools();
+            const keep = active.filter(name => selected.includes(name));
+            if (keep.length !== active.length) setSpineTools(keep);
+          }
         }
         if (hook === "session_start" && ctx.hasUI) {
           const missing = missingSwitchTools(saved, activeSpineTools());
@@ -1161,25 +1165,20 @@ type PiToolDeclaration = {
 
 function piToolState(branchEntries: readonly SessionEntry[]) {
   const tools = new Map<string, PiToolDeclaration>();
-  const removed = new Set<string>();
+  let recorded = false;
   for (const entry of branchEntries) {
     for (const message of sessionEntryToContextMessages(entry)) {
       if (!isPiHostSystemMessage(message)) continue;
+      recorded = true;
       const system = message as {
         toolsRemoved?: readonly { name: string }[];
         toolsAdded?: readonly PiToolDeclaration[];
       };
-      for (const { name } of system.toolsRemoved ?? []) {
-        tools.delete(name);
-        removed.add(name);
-      }
-      for (const added of system.toolsAdded ?? []) {
-        tools.set(added.name, added);
-        removed.delete(added.name);
-      }
+      for (const { name } of system.toolsRemoved ?? []) tools.delete(name);
+      for (const added of system.toolsAdded ?? []) tools.set(added.name, added);
     }
   }
-  return { tools: [...tools.values()], removed };
+  return { tools: [...tools.values()], recorded };
 }
 
 /**

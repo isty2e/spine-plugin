@@ -350,13 +350,30 @@ test("/spine off bypasses folding, tool calls and prompt injection; on replays t
   await h.emit("session_shutdown");
 });
 
-test("returning from an off branch respects removals even when no Spine tools remain", async (t) => {
+test("returning from an off branch keeps the recorded selection, including tools never activated", async (t) => {
   const h = createHarness();
   createPiExtension({ compaction: "host" })(h.api);
   t.after(() => h.emit("session_shutdown"));
   await h.emit("session_start");
   const tools = h.api.getActiveTools().map(name => ({ name, description: "", parameters: {} }));
-  await h.recordMessageEnd({ role: "system", toolsAdded: tools, timestamp: 1 });
+  await h.recordMessageEnd({ role: "system", toolsAdded: [{ name: "read" }], timestamp: 0 });
+  h.api.setActiveTools(["read"]);
+  await h.spine("off");
+  h.branch.pop();
+  await h.emit("session_tree");
+  assert.deepEqual(h.api.getActiveTools(), ["read"]);
+
+  const first = [tools[0]];
+  h.api.setActiveTools(["read", first[0].name]);
+  await h.spine("off");
+  await h.spine("on");
+  await h.recordMessageEnd({ role: "system", toolsAdded: first, timestamp: 1 });
+  await h.spine("off");
+  h.branch.pop();
+  await h.emit("session_tree");
+  assert.deepEqual(h.api.getActiveTools(), ["read", first[0].name]);
+
+  await h.recordMessageEnd({ role: "system", toolsAdded: tools.slice(1), timestamp: 2 });
   await h.recordMessageEnd({ role: "system", toolsRemoved: tools, timestamp: 2 });
   h.api.setActiveTools(["read"]);
   await h.spine("off");
