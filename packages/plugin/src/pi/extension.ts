@@ -1198,26 +1198,18 @@ async function compactWithSpine({ event, messages }: CompactionView, ctx: Extens
   return { compaction };
 }
 
-type PiToolDeclaration = {
-  name: string;
-  description: string;
-  parameters: Record<string, unknown>;
-};
+type PiSystemMessage = NonNullable<CompactionEntry["systemMessage"]>;
+type PiToolDeclaration = NonNullable<PiSystemMessage["toolsAdded"]>[number];
 
 function piToolState(branchEntries: readonly SessionEntry[]) {
   const tools = new Map<string, PiToolDeclaration>();
   let recorded = false;
   for (const entry of branchEntries) {
-    for (const message of sessionEntryToContextMessages(entry)) {
-      if (!isPiHostSystemMessage(message)) continue;
-      recorded = true;
-      const system = message as {
-        toolsRemoved?: readonly { name: string }[];
-        toolsAdded?: readonly PiToolDeclaration[];
-      };
-      for (const { name } of system.toolsRemoved ?? []) tools.delete(name);
-      for (const added of system.toolsAdded ?? []) tools.set(added.name, added);
-    }
+    // Pi derives compaction snapshots from these same system messages.
+    if (entry.type !== "message" || entry.message.role !== "system") continue;
+    recorded = true;
+    for (const { name } of entry.message.toolsRemoved ?? []) tools.delete(name);
+    for (const added of entry.message.toolsAdded ?? []) tools.set(added.name, added);
   }
   return { tools: [...tools.values()], recorded };
 }
