@@ -6,7 +6,10 @@ import {
   type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
 
-import type { PiAgentMessage } from "./messages.js";
+import type { SpineProjection } from "@spinejit/spine-sdk";
+import { unarrivedBirths } from "@spinejit/spine-sdk/host";
+
+import { arrivalOf, type PiAgentMessage } from "./messages.js";
 import { PI_COMPACT_ENTRY_TYPE, type PiCompactionOwnership } from "./protocol.js";
 import { PiSessionRecoveryError, planReplay, type PiBranchEntry, type PiReplaySource } from "./recovery.js";
 
@@ -41,9 +44,19 @@ function retainedStart(branch: readonly PiBranchEntry[], checkpoint: number): nu
   return branch[start]!.id === firstKeptEntryId ? start : checkpoint;
 }
 
+/** A result can already be in Pi's source before the next sampling joins it in Core. */
+export function enteredArrivals(sources: readonly PiReplaySource[], entered = new Set<string>()): Set<string> {
+  for (const source of sources) {
+    const arrival = arrivalOf(source.message);
+    if (arrival !== null) entered.add(arrival.producer.join("."));
+  }
+  return entered;
+}
+
 interface BranchView {
   readonly entries: readonly SessionEntry[];
   readonly sources: readonly PiReplaySource[];
+  readonly entered: ReadonlySet<string>;
   readonly checkpointIndex: number;
 }
 
@@ -55,7 +68,8 @@ function readBranch(manager: BranchReader, mode: PiCompactionOwnership) {
   let checkpoint = entries.length - 1;
   while (checkpoint >= 0 && entries[checkpoint]!.type !== "compaction") checkpoint--;
   const start = checkpoint < 0 ? 0 : retainedStart(entries, checkpoint);
-  return { plan, view: { entries: entries.slice(start), sources: plan.sources, checkpointIndex: checkpoint - start } };
+  const entered = enteredArrivals(plan.sources);
+  return { plan, view: { entries: entries.slice(start), sources: plan.sources, entered, checkpointIndex: checkpoint - start } };
 }
 
 /** The current Pi projection window and durable Spine sources, scoped to one session. */
@@ -86,8 +100,16 @@ export class LivePiBranch {
       for (const source of sources) source.boundary += offset;
       for (const entry of delta) this.view.entries.push(entry);
       for (const source of sources) this.view.sources.push(source);
+      enteredArrivals(sources, this.view.entered);
     }
     return this.view;
+  }
+
+  undelivered(projection: SpineProjection) {
+    const pending = unarrivedBirths(projection);
+    if (pending.length === 0) return pending;
+    const { entered } = this.read();
+    return pending.filter((birth) => !entered.has(birth.producer.join(".")));
   }
 
   forProjection() {

@@ -68,7 +68,6 @@ import {
 } from "./lifecycle.js";
 import {
   arrivalMessage,
-  arrivalOf,
   isPiHostSystemMessage,
   materializePiContextCells,
   retainedPosition,
@@ -868,13 +867,9 @@ function registerLifecycleHandlers(
 
   pi.on("agent_settled", async (event, ctx) => {
     if (slot.mode !== "sdk" || slot.current === null) return;
-    const { children, latestContext } = slot.current;
+    const { children, latestContext, branch } = slot.current;
     if (event.aborted) children.stop();
-    const entered = enteredArrivals(slot.current.branch.read().sources);
-    children.settle(
-      unarrivedBirths(latestContext.projection).filter((birth) => !entered.has(birth.producer.join("."))),
-      event.aborted,
-    );
+    children.settle(branch.undelivered(latestContext.projection), event.aborted);
     if (event.aborted) return;
     // Without a UI (print mode, Spawn children) Pi exits once the agent settles.
     // Hold it until a running child arrives; that arrival starts the next turn.
@@ -1557,7 +1552,7 @@ function controlToolAdmission(
   const reason = spineToolRefusal(
     slot.current.latestContext.projection,
     toolName as (typeof CONTROL_TOOLS)[number],
-    enteredArrivals(slot.current.branch.read().sources),
+    slot.current.branch.read().entered,
     (ctx.sessionManager.getHeader() as { birth?: number[] } | null)?.birth ?? null,
     slot.current.lifecycle.responseCalls,
   );
@@ -1570,14 +1565,6 @@ function childScope(ctx: ExtensionContext): ChildSessionScope {
     parentSessionId: ctx.sessionManager.getSessionId(),
     ...(parentSessionFile === undefined ? {} : { parentSessionFile }),
   };
-}
-
-/** Producers whose arrival is in the session's source, admitted or not yet committed. */
-function enteredArrivals(sources: readonly PiReplaySource[]): Set<string> {
-  return new Set(sources.flatMap((source) => {
-    const arrival = arrivalOf(source.message);
-    return arrival === null ? [] : [arrival.producer.join(".")];
-  }));
 }
 
 /** Names each birth by the Pi entry at its sampling's first source boundary on the current branch. */
@@ -1605,7 +1592,7 @@ function launchChildren(
   compactionMode: PiCompactionOwnership,
   childInvocation: ChildLauncher,
 ): void {
-  const births = unarrivedBirths(projection);
+  const births = session.branch.undelivered(projection);
   if (births.length === 0) return;
   const leaf = slot.samplingLeaf;
   let prefix: SessionEntry[] | undefined;
@@ -1647,7 +1634,7 @@ async function recoverChildren(
   compactionMode: PiCompactionOwnership,
   childInvocation: ChildLauncher,
 ): Promise<void> {
-  const births = unarrivedBirths(session.latestContext.projection);
+  const births = session.branch.undelivered(session.latestContext.projection);
   if (births.length === 0) return;
   const scope = childScope(ctx);
   const refs = birthRefs(session.branch.read().sources, births);
@@ -1710,7 +1697,7 @@ function deliverArrival(
 ): void {
   if (slot.current !== session) return;
   const key = arrival.producer.join(".");
-  if (!unarrivedBirths(session.latestContext.projection).some((birth) => birth.producer.join(".") === key)) return;
+  if (!session.branch.undelivered(session.latestContext.projection).some((birth) => birth.producer.join(".") === key)) return;
   pi.sendMessage(arrivalMessage(arrival), { deliverAs: "steer", triggerTurn: wake });
 }
 

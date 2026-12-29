@@ -1071,6 +1071,42 @@ test("returning to a branch recovers each child only after its previous writer e
   await pi.emit("session_shutdown", { type: "session_shutdown", reason: "quit" }, ctx.context);
 });
 
+test("resume only recovers missing arrivals, even before a request commits the recorded ones", async () => {
+  const sessionFile = join(await mkdtemp(join(tmpdir(), "pi-spine-arrived-")), "parent.jsonl");
+  const open = async (prefix) => {
+    const pi = mockPi();
+    const branch = recordBranch(pi);
+    branch.push(...prefix);
+    const ctx = extensionContext("pi-arrived", { sessionFile, branch });
+    ctx.context.hasUI = false;
+    pi.api.exec = async (_command, args) => childReply(args, "done");
+    createPiExtension()(pi.api);
+    await pi.emit("session_start", { type: "session_start", reason: "resume" }, ctx.context);
+    return { pi, ctx, branch };
+  };
+  const live = await open([]);
+  await live.pi.emit("message_end", { type: "message_end", message: user("request") }, live.ctx.context);
+  await sample(live.pi, live.ctx, [{ id: "spawn", name: "spine_spawn", input: { tasks: SPAWN_TASKS } }]);
+  await until(() => live.pi.sent.length === 2);
+  const [[first], [second]] = live.pi.sent;
+  await live.pi.emit("message_end", { type: "message_end", message: first }, live.ctx.context);
+  await live.pi.emit("session_shutdown", { type: "session_shutdown", reason: "reload" }, live.ctx.context);
+
+  const resumed = await open(live.branch);
+  await until(() => resumed.pi.sent.some(([m]) => m.details.arrival.producer.join(".") === second.details.arrival.producer.join(".")));
+  for (const [message] of resumed.pi.sent) {
+    await resumed.pi.emit("message_end", { type: "message_end", message }, resumed.ctx.context);
+  }
+  assert.deepEqual(resumed.pi.sent.map(([m]) => m.details.arrival.producer), [second.details.arrival.producer]);
+  await resumed.pi.emit("session_shutdown", { type: "session_shutdown", reason: "reload" }, resumed.ctx.context);
+
+  const again = await open(resumed.branch);
+  await sample(again.pi, again.ctx, [], "both in");
+  assert.equal(again.ctx.aborts, 0);
+  assert.deepEqual(again.pi.sent, []);
+  await again.pi.emit("session_shutdown", { type: "session_shutdown", reason: "quit" }, again.ctx.context);
+});
+
 test("reload hands off pending children without blocking shutdown or reading unfinished sessions", async () => {
   const dir = await mkdtemp(join(tmpdir(), "pi-spine-spawn-restart-"));
   const sessionFile = join(dir, "parent.jsonl");
