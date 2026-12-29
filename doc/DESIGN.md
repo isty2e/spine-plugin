@@ -281,12 +281,28 @@ Pi reads the active branch after the inherited prefix (`inheritedEntryCount`),
 both at exit and on restart. A tool receipt is not a birth. If the child
 committed a Spawn, Pi replays the branch to identify the producers it still
 has to join. Each producer counts once. A result can be on disk before Core
-joins it, and a reply can be saved before its commit. For such a reply only
-results in the input at `sampling_started` count.
+joins it, and a reply can be saved before its commit. An arrival after
+`sampling_started` is too late for that request.
 
-Known limitation: a Pi context edit can hide an arrival without removing
-it from the session log. Spine can then accept a reply even if the child
-never received that result in a model request.
+Core joins the first arrival for each producer even if a Pi extension
+removes the result text. Spine uses the saved branch to decide whether
+the child saw the result. It looks for the full arrival text in the
+context it reconstructs for at least one request with a saved assistant
+response. The saved stop reason determines which responses count: tool
+calls and length-limited responses qualify, but errors and aborts don't.
+
+An edit can hide the result before the first such request. Restoring the
+text lets a later request count if the source is still editable. A
+checkpoint can also keep a fixed copy without a Pi entry ID. A summary
+alone doesn't count. Once the child has seen a result, a later edit or
+compaction doesn't undo that.
+
+This check assumes that no one edits the child's session directly between
+context assembly and `sampling_started`. A concurrent edit can appear to
+affect the wrong request. In ordinary Pi event handlers, `ctx.sessionManager`
+is read-only. Extensions submit edits at `turn_end` or `agent_before_settle`.
+The log can't show changes that later extensions make only to the outgoing
+request.
 
 For a live execution, only a reply appended to the active branch after
 dispatch can supply its result. If the child exits without an end, Pi

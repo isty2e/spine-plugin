@@ -79,6 +79,7 @@ export function buildPiReplayPlan(options: BuildPiReplayPlanOptions): PiReplayPl
 export function planReplay(
   options: Omit<BuildPiReplayPlanOptions, "projectSession">,
   projectCheckpoint: (index: number) => PiCheckpointProjection | undefined,
+  onCheckpoint?: (index: number, sources: readonly PiReplaySource[]) => void,
 ): PiReplayPlan {
   const compactionMode: PiCompactionOwnership = options.compactionMode ?? "spine";
   const inputs: ReplayItem[] = [];
@@ -88,6 +89,14 @@ export function planReplay(
   let boundary = 0;
   let compactAwaitingPiEntry = false;
   let pendingHostCompaction: { entry: PiBranchEntry; index: number; bufferedEntries: PiBranchEntry[] } | null = null;
+
+  function applyCheckpoint(index: number, barrier: CompactBarrier, replacements: PiReplaySource[]) {
+    inputs.push({ type: "compact", barrier });
+    sources = replacements;
+    epoch = barrier.next_epoch;
+    boundary = barrier.replacement_boundaries.at(-1)! + 1;
+    onCheckpoint?.(index, sources);
+  }
 
   const appendSourceEntry = (entry: PiBranchEntry): void => {
     for (const message of options.messagesForEntry(entry)) {
@@ -142,14 +151,11 @@ export function planReplay(
       boundary,
       replacement_boundaries: replacementBoundaries,
     };
-    inputs.push({ type: "compact", barrier });
-    sources = replacements.map((replacement, offset) => ({
+    applyCheckpoint(pending.index, barrier, replacements.map((replacement, offset) => ({
       boundary: replacementBoundaries[offset]!,
       message: replacement.message,
       entryId: replacement.entryId,
-    }));
-    epoch = barrier.next_epoch;
-    boundary = replacementBoundaries.at(-1)! + 1;
+    })));
     for (const bufferedEntry of pending.bufferedEntries) {
       appendSourceEntry(bufferedEntry);
     }
@@ -220,16 +226,13 @@ export function planReplay(
             "Pi Spine compact entry does not match the preceding host compaction entry",
           );
         }
-        inputs.push({ type: "compact", barrier: compact.barrier });
-        sources = compact.replacementMessages.map((message, offset) => ({
+        applyCheckpoint(pending.index, compact.barrier, compact.replacementMessages.map((message, offset) => ({
           boundary: compact.barrier.replacement_boundaries[offset]!,
           message: message as PiAgentMessage,
           entryId: offset === 0
             ? (anchoredId ?? compactionId)
             : storedEntryId(compact.replacementEntryIds, offset),
-        }));
-        epoch = compact.barrier.next_epoch;
-        boundary = compact.barrier.replacement_boundaries.at(-1)! + 1;
+        })));
         pendingHostCompaction = null;
         for (const bufferedEntry of pending.bufferedEntries) {
           appendSourceEntry(bufferedEntry);
@@ -242,14 +245,11 @@ export function planReplay(
         );
       }
       compactAwaitingPiEntry = true;
-      inputs.push({ type: "compact", barrier: compact.barrier });
-      sources = compact.replacementMessages.map((message, offset) => ({
+      applyCheckpoint(index, compact.barrier, compact.replacementMessages.map((message, offset) => ({
         boundary: compact.barrier.replacement_boundaries[offset]!,
         message: message as PiAgentMessage,
         entryId: storedEntryId(compact.replacementEntryIds, offset),
-      }));
-      epoch = compact.barrier.next_epoch;
-      boundary = compact.barrier.replacement_boundaries.at(-1)! + 1;
+      })));
       continue;
     }
 

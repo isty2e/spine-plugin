@@ -1076,29 +1076,38 @@ test("returning to a branch recovers each child only after its previous writer e
   await pi.emit("session_shutdown", { type: "session_shutdown", reason: "quit" }, ctx.context);
 });
 
+async function nestedSpawn(compaction = "spine") {
+  const scope = { parentSessionId: "parent", parentSessionFile: join(await mkdtemp(join(tmpdir(), "pi-spine-nested-")), "parent.jsonl") };
+  const birth = { origin: "entry", producer: [1, 1] };
+  const sessionFile = childSessionPath(scope, birth);
+  const id = await writeChildPrefixSession({ cwd: tmpdir(), scope, birth, attempt: 0, prefix: childPrefix([]) });
+  const pi = mockPi();
+  const branch = recordBranch(pi);
+  const ctx = extensionContext(id, { sessionFile, branch });
+  pi.api.exec = async (_command, args) => childReply(args, "done");
+  createPiExtension({ compaction })(pi.api);
+  await pi.emit("session_start", { type: "session_start", reason: "new" }, ctx.context);
+  const record = (message) => pi.emit("message_end", { type: "message_end", message }, ctx.context);
+  let written = 0;
+  const saved = async () => {
+    await appendFile(sessionFile, branch.slice(written).map(entry => JSON.stringify(entry) + "\n").join(""));
+    written = branch.length;
+    return (await readChildHistory(sessionFile, compaction)).end;
+  };
+  const edit = (entry, replacement) => branch.push({
+    type: "context_edit", id: `edit-${branch.length}`, parentId: branch.at(-1).id,
+    targetId: entry.id, replacement,
+  });
+
+  await record(user("assignment"));
+  await sample(pi, ctx, [{ id: "spawn", name: "spine_spawn", input: { tasks: SPAWN_TASKS } }]);
+  await until(() => pi.sent.length === 2);
+  return { pi, branch, ctx, record, saved, edit };
+}
+
 for (const timing of ["before", "during"]) {
   test(`a nested child sees each producer once (last result ${timing} the final request)`, async () => {
-    const scope = { parentSessionId: "parent", parentSessionFile: join(await mkdtemp(join(tmpdir(), "pi-spine-nested-")), "parent.jsonl") };
-    const birth = { origin: "entry", producer: [1, 1] };
-    const sessionFile = childSessionPath(scope, birth);
-    const id = await writeChildPrefixSession({ cwd: tmpdir(), scope, birth, attempt: 0, prefix: childPrefix([]) });
-    const pi = mockPi();
-    const branch = recordBranch(pi);
-    const ctx = extensionContext(id, { sessionFile, branch });
-    pi.api.exec = async (_command, args) => childReply(args, "done");
-    createPiExtension()(pi.api);
-    await pi.emit("session_start", { type: "session_start", reason: "new" }, ctx.context);
-    const record = (message) => pi.emit("message_end", { type: "message_end", message }, ctx.context);
-    let written = 0;
-    const saved = async () => {
-      await appendFile(sessionFile, branch.slice(written).map(entry => JSON.stringify(entry) + "\n").join(""));
-      written = branch.length;
-      return (await readChildHistory(sessionFile)).end;
-    };
-
-    await record(user("assignment"));
-    await sample(pi, ctx, [{ id: "spawn", name: "spine_spawn", input: { tasks: SPAWN_TASKS } }]);
-    await until(() => pi.sent.length === 2);
+    const { pi, ctx, record, saved } = await nestedSpawn();
     const [[first], [second]] = pi.sent;
     await record(first);
     await record(first);
@@ -1113,6 +1122,101 @@ for (const timing of ["before", "during"]) {
     await record(reply);
     const terminal = timing === "before" ? { outcome: "completed", memory: "finished" } : null;
     assert.deepEqual(await saved(), { open: 0, terminal });
+    assert.equal(ctx.aborts, 0);
+    await pi.emit("session_shutdown", { type: "session_shutdown", reason: "quit" }, ctx.context);
+  });
+}
+
+test("a nested reply needs each result in an answered request, not just a Core join", async () => {
+  const { pi, ctx, branch, record, saved, edit } = await nestedSpawn();
+  const [[first], [second]] = pi.sent;
+  await record(first);
+  await record(second);
+  const result = branch.at(-1);
+  await record(second); // Core uses only the first source for this producer.
+  edit(result, null);
+  const hidden = await sample(pi, ctx, [], "missing a result");
+  assert.equal(contents(hidden.context).includes(second.content), false);
+  const incomplete = await saved();
+  assert.equal(incomplete.open, 0);
+  assert.equal(incomplete.terminal, null);
+  assert.match(incomplete.diagnostic, /result/);
+
+  // A replacement still carries the arrival's typed details.
+  edit(result, { content: "redacted" });
+  const changed = await sample(pi, ctx, [], "still missing");
+  assert.ok(contents(changed.context).includes("redacted"));
+  assert.equal((await saved()).terminal, null);
+
+  edit(result, { content: result.content });
+  const seen = await sample(pi, ctx, [{ id: "open", name: "spine_open", input: { goal: "review" } }]);
+  assert.equal(contents(seen.context).filter(text => text === second.content).length, 1);
+  edit(result, null);
+  const final = await sample(pi, ctx, [], "finished");
+  assert.equal(contents(final.context).includes(second.content), false);
+  assert.deepEqual(await saved(), { open: 0, terminal: { outcome: "completed", memory: "finished" } });
+  assert.equal(ctx.aborts, 0);
+  await pi.emit("session_shutdown", { type: "session_shutdown", reason: "quit" }, ctx.context);
+});
+
+test("an arrival draft can keep its details but lose the result before Pi saves it", async () => {
+  const { pi, ctx, branch, record, saved, edit } = await nestedSpawn();
+  const [[first], [second]] = pi.sent;
+  await record(first);
+  await record({ ...second, content: "redacted" });
+  const result = branch.at(-1);
+  const { context } = await sample(pi, ctx, [], "partial");
+  assert.ok(contents(context).includes("redacted"));
+  assert.equal((await saved()).terminal, null);
+
+  edit(result, { content: [{ type: "text", text: second.content }] });
+  await sample(pi, ctx, [], "finished");
+  assert.deepEqual((await saved()).terminal, { outcome: "completed", memory: "finished" });
+  assert.equal(ctx.aborts, 0);
+  await pi.emit("session_shutdown", { type: "session_shutdown", reason: "quit" }, ctx.context);
+});
+
+for (const checkpoint of ["retained", "summarized", "without entry IDs"]) {
+  test(`a nested result must reach an answered request across a checkpoint (${checkpoint})`, async () => {
+    const { pi, ctx, branch, record, saved, edit } = await nestedSpawn("host");
+    const [[first], [second]] = pi.sent;
+    await record(first);
+    await record(second);
+    const result = branch.at(-1);
+
+    // Even a saved assistant error is not evidence that the model received its input.
+    await requestContext(pi, ctx.context);
+    const failed = { ...assistant([], "error"), errorMessage: "unavailable" };
+    await record(failed);
+    await pi.emit("turn_end", { type: "turn_end", turnIndex: 0, message: failed, toolResults: [] }, ctx.context);
+    assert.deepEqual((await saved()).terminal, { outcome: "errored", diagnostic: "unavailable" });
+    const unbound = checkpoint === "without entry IDs";
+    if (!unbound) {
+      edit(result, null);
+      await sample(pi, ctx, [], "partial");
+      assert.equal((await saved()).terminal, null);
+    }
+
+    const keep = checkpoint !== "summarized";
+    const compactionEntry = {
+      type: "compaction", id: "checkpoint", parentId: branch.at(-1).id, summary: "partial work", tokensBefore: 12,
+      firstKeptEntryId: keep ? branch[0].id : "checkpoint",
+    };
+    branch.push(compactionEntry);
+    await pi.emit("session_compact", {
+      type: "session_compact", compactionEntry, fromExtension: false, reason: "manual", willRetry: false,
+    }, ctx.context);
+    if (unbound) {
+      // Without bindings, replay uses the saved copy rather than the editable Pi entry.
+      delete branch.at(-1).data.replacementEntryIds;
+      edit(result, null);
+      await pi.emit("session_tree", { type: "session_tree" }, ctx.context);
+    } else {
+      edit(result, { content: result.content });
+    }
+    const final = await sample(pi, ctx, [], "finished");
+    assert.equal(contents(final.context.filter(m => m.role === "custom")).includes(second.content), keep);
+    assert.deepEqual((await saved()).terminal, keep ? { outcome: "completed", memory: "finished" } : null);
     assert.equal(ctx.aborts, 0);
     await pi.emit("session_shutdown", { type: "session_shutdown", reason: "quit" }, ctx.context);
   });

@@ -30,6 +30,7 @@ export function planPiBranch(
   currentSessionId: string,
   branch: readonly PiBranchEntry[],
   compactionMode: PiCompactionOwnership = "spine",
+  onCheckpoint?: (index: number, sources: readonly PiReplaySource[]) => void,
 ) {
   return planReplay({
     currentSessionId,
@@ -47,7 +48,7 @@ export function planPiBranch(
         messages: entry.messages as PiAgentMessage[],
       })),
     };
-  });
+  }, onCheckpoint);
 }
 
 function retainedStart(branch: readonly PiBranchEntry[], checkpoint: number): number {
