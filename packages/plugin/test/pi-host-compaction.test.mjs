@@ -327,7 +327,6 @@ test("/spine off bypasses folding, tool calls and prompt injection; on replays t
 
   await h.spine("on");
   assert.deepEqual(h.api.getActiveTools(), selected);
-  h.api.setActiveTools(["read", "spine_spawn"]);
   await h.emit("session_start", { reason: "reload" });
   assert.deepEqual(h.api.getActiveTools(), selected);
   await h.emit("before_agent_start", { systemPromptOptions: prompt });
@@ -370,27 +369,56 @@ test("returning from an off branch respects removals even when no Spine tools re
   assert.equal(h.aborts, 0);
 });
 
-test("/spine on restores its selection until Pi records the next prompt", async () => {
+test("restoring an enabled branch preserves Pi's tool selection before and after a system update", async (t) => {
   const h = createHarness();
   createPiExtension({ compaction: "host" })(h.api);
+  t.after(() => h.emit("session_shutdown"));
   h.api.setActiveTools(["read"]);
   await h.emit("session_start");
   const prompt = { appendSystemPrompt: "original" };
   await h.emit("before_agent_start", { systemPromptOptions: prompt });
   assert.equal(prompt.appendSystemPrompt, "original");
   await h.spine("on");
-  h.api.setActiveTools(["read"]);
-  await h.emit("session_start", { reason: "reload" });
   assert.ok(h.api.getActiveTools().includes("spine_open"));
-  assert.ok(h.api.getActiveTools().includes("read"));
-
+  for (const selected of [["read", "spine_spawn"], ["read"]]) {
+    h.api.setActiveTools(selected);
+    await h.emit("session_start", { reason: "resume" });
+    assert.deepEqual(h.api.getActiveTools(), selected);
+    assert.match(h.notifications.at(-1)[0], /spine_open/);
+    await h.spine("on");
+    assert.ok(h.api.getActiveTools().includes("spine_open"));
+  }
   const toolsRemoved = [...h.tools.keys()].map(name => ({ name }));
   await h.recordMessageEnd({ role: "system", toolsRemoved, timestamp: 1 });
   // On resume, Pi applies a new --tools +spine_open after replaying removals.
   h.api.setActiveTools(["read", "spine_open"]);
   await h.emit("session_start", { reason: "resume" });
   assert.deepEqual(h.api.getActiveTools(), ["read", "spine_open"]);
-  await h.emit("session_shutdown");
+  await h.spine("on");
+  assert.deepEqual(h.api.getActiveTools(), ["read", "spine_open"]);
+});
+
+test("switching Spine preserves unrelated tools even when Pi refreshes its allowlist", async (t) => {
+  const h = createHarness();
+  const register = h.api.registerTool;
+  h.api.registerTool = tool => {
+    register(tool);
+    if (!h.api.getActiveTools().includes("bash")) h.api.setActiveTools([...h.api.getActiveTools(), "bash"]);
+  };
+  createPiExtension({ compaction: "host" })(h.api);
+  t.after(() => h.emit("session_shutdown"));
+  await h.emit("session_start");
+  h.api.setActiveTools(["read", "spine_open"]);
+  await h.spine("off");
+  assert.deepEqual(h.api.getActiveTools(), ["read"]);
+  await h.spine("on");
+  assert.deepEqual(h.api.getActiveTools(), ["read", "spine_open"]);
+  const on = h.branch.pop();
+  await h.emit("session_tree");
+  assert.deepEqual(h.api.getActiveTools(), ["read"]);
+  h.branch.push(on);
+  await h.emit("session_tree");
+  assert.deepEqual(h.api.getActiveTools(), ["read", "spine_open"]);
 });
 
 test("an off branch reopens without a runtime and can adopt a host checkpoint even after a failed on", async () => {

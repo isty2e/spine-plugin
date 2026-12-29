@@ -322,8 +322,16 @@ function activatePiExtension(
     treeDisplay: new SpineTreeDisplay(),
     samplingLeaf: null,
   };
-  const expose = (exposure: "direct" | "hidden") => registerSpineTools(pi, slot, configToml, exposure);
-  expose("direct");
+  registerSpineTools(pi, slot, configToml, "direct");
+  function expose(exposure: "direct" | "hidden") {
+    // Pi refreshes the whole registry on re-registration. With --tools it
+    // can reactivate unrelated allowlisted tools that were turned off.
+    const before = new Set(pi.getActiveTools());
+    registerSpineTools(pi, slot, configToml, exposure);
+    const active = pi.getActiveTools();
+    const selected = active.filter(name => before.has(name) || isSpineToolName(name));
+    if (selected.length !== active.length) pi.setActiveTools(selected);
+  }
   const modes = new Map<string, PiSpineMode>();
   pi.on("session_start", (_event, ctx) => {
     const sessionId = ctx.sessionManager.getSessionId();
@@ -514,17 +522,22 @@ function sessionTreeVisible(ctx: ExtensionContext): boolean {
 }
 
 function branchSwitch(branch: readonly SessionEntry[]) {
-  let newerPrompt = false;
+  let laterSystemMessage = false;
   for (let i = branch.length - 1; i >= 0; i--) {
     const entry = branch[i]!;
-    if (entry.type === "message" && isPiHostSystemMessage(entry.message)) newerPrompt = true;
+    if (entry.type === "message" && isPiHostSystemMessage(entry.message)) laterSystemMessage = true;
     if (entry.type !== "custom" || entry.customType !== SWITCH_ENTRY) continue;
     const data = entry.data;
     if (isRecord(data) && typeof data.enabled === "boolean" && Array.isArray(data.tools)) {
-      return { enabled: data.enabled, tools: data.tools.filter(isSpineToolName), newerPrompt };
+      return { enabled: data.enabled, tools: data.tools.filter(isSpineToolName), laterSystemMessage };
     }
   }
   return undefined;
+}
+
+function missingSwitchTools(saved: ReturnType<typeof branchSwitch>, active: readonly SpineToolName[]) {
+  if (!saved?.enabled || saved.laterSystemMessage) return [];
+  return saved.tools.filter(name => !active.includes(name));
 }
 
 function releaseSession(slot: MutableSessionSlot): void {
@@ -597,8 +610,9 @@ function registerLifecycleHandlers(
         const hidden = slot.mode === "off";
         if (hidden) expose("direct");
         slot.mode = "sdk";
-        // Pi records tool changes with the next prompt, not when the command runs.
-        if (saved && !saved.newerPrompt) {
+        // Tree navigation can return to a switch before Pi recorded its tool
+        // selection. On startup Pi's loadout includes this run's CLI choices.
+        if (hook === "session_tree" && saved && !saved.laterSystemMessage) {
           setSpineTools(saved.tools);
         } else if (hidden) {
           // Re-registering a hidden tool must not undo a recorded removal.
@@ -606,6 +620,12 @@ function registerLifecycleHandlers(
           const { removed } = piToolState(branch);
           const active = activeSpineTools();
           if (active.some(name => removed.has(name))) setSpineTools(active.filter(name => !removed.has(name)));
+        }
+        if (hook === "session_start" && ctx.hasUI) {
+          const missing = missingSwitchTools(saved, activeSpineTools());
+          if (missing.length) ctx.ui.notify(
+            "Pi left these saved Spine tools inactive: " + missing.join(", ") + ". Run /spine on to request them again.", "info",
+          );
         }
       }
       const session = await rebuild(ctx);
@@ -623,9 +643,14 @@ function registerLifecycleHandlers(
         return;
       }
       const action = args.trim();
-      const status = () => ctx.ui.notify(slot.mode === "off" ? "Spine is off."
-        : slot.fault ? "Spine is faulted."
-        : activeSpineTools().length ? "Spine is on." : "Spine is on, but its tools are inactive.", "info");
+      const status = () => {
+        const tools = activeSpineTools();
+        ctx.ui.notify(slot.mode === "off" ? "Spine is off."
+          : slot.fault ? "Spine is faulted."
+          : tools.length === 0 ? "Spine is on, but its tools are inactive."
+          : tools.length === PI_SPINE_TOOL_NAMES.length ? "Spine is on."
+          : "Spine is on. Active tools: " + tools.join(", "), "info");
+      };
       if (!action || action === "status") return status();
       if (action !== "on" && action !== "off") {
         ctx.ui.notify("Usage: /spine [on|off|status]", "warning");
@@ -650,9 +675,12 @@ function registerLifecycleHandlers(
       }
 
       const resuming = slot.mode === "off";
-      if (!resuming && (slot.fault !== null || activeSpineTools().length)) return status();
+      if (!resuming && slot.fault !== null) return status();
+      const active = activeSpineTools();
       const branch = ctx.sessionManager.getBranch();
       const saved = branchSwitch(branch);
+      const missing = missingSwitchTools(saved, active);
+      if (!resuming && active.length && !missing.length) return status();
       const leaf = branch.at(-1)?.id;
       try {
         if (resuming) {
@@ -663,14 +691,16 @@ function registerLifecycleHandlers(
           }
           expose("direct");
         }
-        setSpineTools(saved?.tools.length ? saved.tools : PI_SPINE_TOOL_NAMES);
+        const selection = saved?.tools.length ? saved.tools : PI_SPINE_TOOL_NAMES;
+        setSpineTools(!resuming && active.length ? [...active, ...missing] : selection);
         const tools = activeSpineTools();
         if (!tools.length) throw new Error("No Spine tools are available.");
+        if (!resuming && tools.length === active.length) return status();
         pi.appendEntry(SWITCH_ENTRY, { enabled: true, tools });
       } catch (cause) {
         if (resuming) disable();
-        else setSpineTools([]);
-        const message = resuming ? "Spine remains off: " : "Spine tools remain inactive: ";
+        else setSpineTools(active);
+        const message = resuming ? "Spine remains off: " : "Could not reactivate Spine tools: ";
         ctx.ui.notify(message + (cause instanceof Error ? cause.message : String(cause)), "error");
         return;
       }
