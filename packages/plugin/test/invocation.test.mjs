@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import test from "node:test";
 
@@ -156,6 +156,47 @@ test("the running Node CLI decides whether --agent-dir consumes an option-shaped
   assert.deepEqual(modern.args, [wrapper]);
   await withPromptArgs(modern.prompts, async (flags) => {
     assert.equal(await readFile(effectiveOptions(flags).systemPrompt, "utf8"), "-nc");
+  });
+});
+
+const bolt = process.env.SPINE_TEST_PI_BOLT;
+test("Pi-Bolt keeps literal --agent-dir and -- values separate from child restrictions", {
+  skip: bolt === undefined && "set SPINE_TEST_PI_BOLT to the Pi-Bolt executable",
+}, async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-spine-bolt-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const agentDir = join(cwd, "agent");
+  const plugin = fileURLToPath(new URL("../dist/pi/invocation.js", import.meta.url));
+  await writeFile(join(cwd, "probe.ts"), `
+    import { writeFileSync } from "node:fs";
+    import { resolvePiInvocation } from ${JSON.stringify(plugin)};
+    export default function (pi) {
+      pi.on("session_start", (_, ctx) => {
+        writeFileSync("report.json", JSON.stringify({ prompt: ctx.getSystemPrompt(), child: resolvePiInvocation(process) }));
+      });
+    }
+  `);
+  const executable = basename(bolt) === bolt ? bolt : resolve(bolt);
+  const result = spawnSync(executable, [
+    "--mode", "rpc", "--no-session", "-ne", "-e", "./probe.ts",
+    "--system-prompt", "--agent-dir", agentDir, "-nc", "--append-system-prompt", "--",
+    "--agent-dir", "--no-skills", "--agent-dir", agentDir,
+  ], {
+    cwd,
+    encoding: "utf8",
+    env: { PATH: process.env.PATH, HOME: cwd, TMPDIR: cwd, PI_OFFLINE: "1", PI_CODING_AGENT_DIR: agentDir },
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr);
+
+  const { prompt, child } = JSON.parse(await readFile(join(cwd, "report.json"), "utf8"));
+  assert.ok(prompt.includes("--agent-dir"));
+  await withPromptArgs(child.prompts, async (flags) => {
+    const options = effectiveOptions([...child.args, ...flags]);
+    assert.equal(options.noContextFiles, true);
+    assert.ok(!options.noSkills);
+    assert.equal(await readFile(options.systemPrompt, "utf8"), "--agent-dir");
+    assert.equal(await readFile(options.appendSystemPrompt[0], "utf8"), "--");
   });
 });
 

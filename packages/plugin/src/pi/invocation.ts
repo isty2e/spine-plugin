@@ -91,14 +91,33 @@ function piOptions(args: string[], script: string | undefined): string[] {
   if (!args.includes("--agent-dir")) return args;
   const [major = 0, minor = 0] = piVersion(script).split(".").map(Number);
   if (major < 1 || (major === 1 && minor < 7)) return args;
+
+  // Pi-Bolt uses the same literal-value options for missing-value errors
+  // and for shielding option values from --agent-dir preprocessing.
+  // Ask the embedded parser rather than duplicating its list of options.
+  const protectValues = script === undefined &&
+    parseArgs(["--system-prompt"]).diagnostics.some((item) => item.type === "error");
+
   const options: string[] = [];
   for (let i = 0; i < args.length; i++) {
-    if (args[i] === "--") {
+    const arg = args[i]!;
+    if (arg === "--") {
       options.push(...args.slice(i));
       break;
     }
-    if (args[i] === "--agent-dir") i++;
-    else options.push(args[i]!);
+    if (arg === "--agent-dir") {
+      i++;
+      continue;
+    }
+    options.push(arg);
+    if (
+      protectValues &&
+      arg.startsWith("-") &&
+      args[i + 1]?.startsWith("-") &&
+      !parseArgs([arg, "--agent-dir"]).unknownFlags.has("agent-dir")
+    ) {
+      options.push(args[++i]!);
+    }
   }
   return options;
 }
