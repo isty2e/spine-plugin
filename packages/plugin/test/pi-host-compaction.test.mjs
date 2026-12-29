@@ -1708,12 +1708,14 @@ test("host checkpoints keep folded memory at the committed cut across edits, rel
     const request = name => h.branch.find(e => e.message?.content?.[0]?.type === "toolCall"
       && e.message.content[0].id === name).id;
     keep = cut === "inside" ? request("B-r") : cut === "at-open" ? request("B-o") : user2.id;
+    const reply = h.branch.find(e => e.message?.content?.[0]?.text === "REPLY_B");
+    h.edit(reply, { content: [{ type: "thinking", thinking: "old reasoning" }, ...reply.message.content] });
     // The custom host keeps more than the preparation proposed.
     await compactAt(h, user3.id);
     const check = messages => {
       const body = messages.map(m => m.content ?? m.summary);
       const text = JSON.stringify(body);
-      assert.doesNotMatch(text, /RAW_|MEM_A|Task 1/);
+      assert.doesNotMatch(text, /RAW_|MEM_A|Task 1|old reasoning|old signature/);
       assert.match(text, /MEM_B[^]*REPLY_B[^]*Task 3/);
       assert.equal(body.filter(s => typeof s === "string" && s.includes("MEM_B")).length, 1);
     };
@@ -1722,10 +1724,12 @@ test("host checkpoints keep folded memory at the committed cut across edits, rel
     assert.equal(live[0].summary, "Checkpoint 1");
     assert.match(JSON.stringify(buildSessionProjection(h.branch).messages), /RAW_B/);
     h.edit(user3, { content: "Task 3 edited" });
+    h.edit(reply, { content: [{ type: "text", text: "REPLY_B revised", textSignature: "old signature" }] });
     await h.emit("session_start", { reason: "reload" });
     const reopened = await h.runTurn([], "reloaded");
     check(reopened);
     assert.ok(reopened.some(m => m.content === "Task 3 edited"));
+    assert.match(JSON.stringify(reopened), /REPLY_B revised/);
     await compactAt(h, keep);
     assert.equal(views.length, 2);
     check(views[1].messages.map(m => m.message));

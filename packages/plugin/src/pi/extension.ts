@@ -1953,6 +1953,7 @@ async function compactionView(
 interface PlacedMessage {
   pos: number;
   item: CompactionMessage;
+  withoutReasoning?: boolean;
 }
 
 function placeMessages(
@@ -1976,7 +1977,7 @@ function placeMessages(
     } else if (pos !== undefined) {
       lastPos = Math.max(lastPos, pos);
       const item = cell.entryId === null ? { coveredEntryIds: covered, message } : { entryId: cell.entryId, message };
-      placed.push({ pos, item });
+      placed.push({ pos, item, withoutReasoning: cell.withoutReasoning });
     }
   }
   return placed;
@@ -2188,7 +2189,7 @@ function hostCompactionReplacements(
   // Use Pi's actual retained range, not the cut proposed before the host ran.
   const kept = new Map(committed.slice(1).map(entry => [entry.sourceEntry.id, entry.messages]));
   const previous = buildSessionProjection(before).entries;
-  for (const { pos, item } of placeMessages(session, previous, sources)) {
+  for (const { pos, item, withoutReasoning } of placeMessages(session, previous, sources)) {
     const at = previous[pos]!.sourceEntry.id;
     const raw = kept.get(at);
     if (!raw || item.message.role === "compactionSummary") continue;
@@ -2196,7 +2197,10 @@ function hostCompactionReplacements(
       // Carry the editable original, without the previous epoch's user labels.
       for (const message of raw) {
         if (isPiHostSystemMessage(message)) continue;
-        messages.push(message as PiAgentMessage);
+        // Unlike user anchors, the old reasoning stays invalid across epochs.
+        messages.push(withoutReasoning && message.role === "assistant"
+          ? { ...message, spineWithoutReasoning: true } as PiAgentMessage
+          : message as PiAgentMessage);
         entryIds.push(item.entryId);
       }
     } else {

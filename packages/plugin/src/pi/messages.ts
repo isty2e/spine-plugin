@@ -213,6 +213,7 @@ interface BoundPiSource {
   message: PiAgentMessage;
   // Undefined while Pi is about to append the source; null for a fold with no Pi entry.
   entryId: string | null | undefined;
+  withoutReasoning: boolean;
 }
 
 export class PiSourceBindings {
@@ -224,7 +225,12 @@ export class PiSourceBindings {
       throw new PiContextMaterializationError(`duplicate Pi source binding ${key}`);
     }
     const positionOnly = entryId === null && retainedPosition(message) !== undefined;
-    this.#messages.set(key, { message: structuredClone(message), entryId: positionOnly ? null : entryId ?? undefined });
+    const copy = structuredClone(message);
+    // Only Spine's compact copy carries this instruction. It survives a new
+    // core plan, but is never part of the assistant message sent to Pi.
+    const withoutReasoning = copy.role === "assistant" && copy.spineWithoutReasoning === true;
+    if (withoutReasoning) delete copy.spineWithoutReasoning;
+    this.#messages.set(key, { message: copy, entryId: positionOnly ? null : entryId ?? undefined, withoutReasoning });
   }
 
   resolve(sourceId: EpochOrdinalId): PiAgentMessage {
@@ -233,6 +239,10 @@ export class PiSourceBindings {
 
   entryId(sourceId: EpochOrdinalId): string | null {
     return this.#require(sourceId).entryId ?? null;
+  }
+
+  requiresWithoutReasoning(sourceId: EpochOrdinalId): boolean {
+    return this.#require(sourceId).withoutReasoning;
   }
 
   /** Fill entry ids that were not known when the source was observed. Length must match. */
@@ -272,6 +282,7 @@ export interface MaterializedPiContextCell {
   readonly cell: ContextPlanCell;
   readonly entryId: string | null;
   readonly message: PiAgentMessage;
+  readonly withoutReasoning: boolean;
 }
 
 export function materializePiContextCells(
@@ -302,18 +313,19 @@ export function materializePiContextCells(
       } else {
         message = bindings.resolve(cell.source_id);
       }
+      const strip = cell.labels.includes("WithoutReasoning") ||
+        (message.role === "assistant" && bindings.requiresWithoutReasoning(cell.source_id));
+      if (strip) message = withoutReasoning(message, renamedCalls);
       for (const label of cell.labels) {
-        message = label === "WithoutReasoning"
-          ? withoutReasoning(message, renamedCalls)
-          : prependUserAnchor(message, label.UserAnchor);
+        if (label !== "WithoutReasoning") message = prependUserAnchor(message, label.UserAnchor);
       }
       if (message.role === "toolResult" && renamedCalls.has(message.toolCallId)) {
         message = { ...message, toolCallId: renamedCalls.get(message.toolCallId)! };
       }
-      cells.push({ cell, entryId, message });
+      cells.push({ cell, entryId, message, withoutReasoning: strip });
       continue;
     }
-    cells.push({ cell, entryId: null, message: materializeProjection(cell) });
+    cells.push({ cell, entryId: null, message: materializeProjection(cell), withoutReasoning: false });
   }
   return cells;
 }
