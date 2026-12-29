@@ -24,10 +24,7 @@ import type {
   PostCommitRecord,
   SpinePlugin,
 } from "@spinejit/spine-host";
-import {
-  createNodeSpineRuntime,
-  type NodeSpineRuntime,
-} from "@spinejit/spine-sdk/node";
+import type { NodeSpineRuntime } from "@spinejit/spine-sdk/node";
 import {
   loadSpineConfigToml,
   runSpawnChild,
@@ -94,6 +91,7 @@ import {
   recoverPiSession,
   type PiReplaySource,
 } from "./recovery.js";
+import { createPiRuntime } from "./runtime.js";
 
 import { SpineTreeDisplay } from "./tree-view.js";
 import { SPINE_TREE_VIEW_REQUEST } from "./tree-view-contract.js";
@@ -296,11 +294,7 @@ function activatePiExtension(
   const compactionOwnerEvent = "pi:compaction-owner:v1";
   const configToml = loadSpineConfigToml();
   const runtimeFactory = options.runtimeFactory ?? {
-    create: (thread: string) => createNodeSpineRuntime({
-      thread,
-      features: ["jit", "spawn"],
-      configToml,
-    }),
+    create: (thread: string) => createPiRuntime(thread, configToml),
   };
 
   pi.registerFlag(CHILD_FLAG, {
@@ -449,6 +443,7 @@ function registerSpineTools(
 function spawnRecoveryPolicy(
   ctx: ExtensionContext,
   pi: ExtensionAPI,
+  hasBirthPrefix: boolean,
 ): SpawnRecoveryPolicy | undefined {
   if (
     !ctx.hasUI ||
@@ -461,7 +456,7 @@ function spawnRecoveryPolicy(
     async choose(failure, signal) {
       const choices = [
         ...(failure.continueable ? ["Continue"] : []),
-        ...(failure.retryable ? ["Retry"] : []),
+        ...(hasBirthPrefix && failure.retryable ? ["Retry"] : []),
         "Abandon",
       ];
       const unavailable = failure.continueable || failure.continueReason === undefined
@@ -494,11 +489,7 @@ function loadCanonicalSpineTools(configToml: string): Array<{
   description: string;
   parameters: ReturnType<typeof Type.Unsafe>;
 }> {
-  const runtime = createNodeSpineRuntime({
-    thread: "pi-tool-catalog",
-    features: ["jit", "spawn"],
-    configToml,
-  });
+  const runtime = createPiRuntime("pi-tool-catalog", configToml);
   try {
     return runtime.toolCatalog().map((tool) => ({
       name: `spine_${tool.id}`,
@@ -1517,14 +1508,14 @@ async function executePiChild(
   });
   const executionRef = `${producer}:attempt-${child.attempt}:${sessionId}`;
   // The child's own session is its result record, the same one recovery reads.
-  const { open, terminal: end } = readChildState(destPath);
+  const { open, terminal: end, diagnostic } = await readChildState(destPath, compactionMode);
   // pi.exec kills the child only through child.signal: a cancelled child that had not ended is aborted.
   if (child.signal.aborted && end?.outcome !== "completed") return { outcome: "aborted", executionRef };
   const terminal: SpawnChildTerminal = end ?? {
     outcome: "errored",
-    diagnostic: open > 0
+    diagnostic: diagnostic ?? (open > 0
       ? `Pi Spawn child exited while ${open} of its own children had not arrived`
-      : "Pi Spawn child exited without a final reply",
+      : "Pi Spawn child exited without a final reply"),
   };
   if (result.code === 0) return { ...terminal, executionRef };
   // A failed exit says why; a completed child keeps its memory.
@@ -1598,7 +1589,7 @@ function launchChildren(
   let prefix: SessionEntry[] | undefined;
   const scope = childScope(ctx);
   const refs = new Map(birthRefs(session.branch.read().sources, births).map((ref) => [ref.producer.join("."), ref]));
-  const recovery = spawnRecoveryPolicy(ctx, pi);
+  const recovery = spawnRecoveryPolicy(ctx, pi, true);
   session.children.launch(births, (birth, peers, signal) => {
     const ref = refs.get(birth.producer.join("."))!;
     const sessionIds = new Map<number, string>();
@@ -1638,7 +1629,8 @@ async function recoverChildren(
   if (births.length === 0) return;
   const scope = childScope(ctx);
   const refs = birthRefs(session.branch.read().sources, births);
-  const recovery = spawnRecoveryPolicy(ctx, pi);
+  // A restarted parent cannot reconstruct the birth prefix, even after a failed Continue.
+  const recovery = spawnRecoveryPolicy(ctx, pi, false);
   const attempts = childSessionAttempts(scope);
   for (const [index, birth] of births.entries()) {
     const ref = refs[index]!;
@@ -1655,15 +1647,22 @@ async function recoverChildren(
         executor: {
           async execute(task, child) {
             if (child.mode === "initial") {
-              const terminal: SpawnChildTerminal = (latest === null ? null : readChildState(latest.path).terminal) ??
-                { outcome: "aborted", diagnostic: "the parent session restarted before this child returned" };
-              // The birth prefix is not kept outside the child session, so a restarted child can only be continued.
-              return {
-                ...terminal,
-                recovery: latest === null
-                  ? { continueable: false, retryable: false, reason: "no child session was saved" }
-                  : { continueable: true, retryable: false },
+              const interrupted = "the parent session restarted before this child returned";
+              if (latest === null) return {
+                outcome: "aborted",
+                diagnostic: interrupted,
+                recovery: { continueable: false, reason: "no child session was saved" },
               };
+              try {
+                const saved = await readChildState(latest.path, compactionMode);
+                return saved.terminal ?? { outcome: "aborted", diagnostic: saved.diagnostic ?? interrupted };
+              } catch (cause) {
+                return {
+                  outcome: "errored",
+                  diagnostic: cause instanceof Error ? cause.message : String(cause),
+                  recovery: { continueable: false, reason: "the saved child session could not be read" },
+                };
+              }
             }
             // Continue is offered only for a saved session.
             ran = true;

@@ -14,6 +14,7 @@ import extension, {
 import { createNodeSpineRuntime } from "@spinejit/spine-sdk/node";
 import { resolvePiInvocation } from "../dist/pi/invocation.js";
 import { loadSpineConfigToml } from "@spinejit/spine-sdk/host";
+import { readChildState, writeChildPrefixSession } from "../dist/pi/child-session.js";
 import { SPINE_TREE_VIEW_REQUEST } from "../dist/pi/tree-view-contract.js";
 
 function requestContext(pi, ctx) {
@@ -1071,6 +1072,46 @@ test("returning to a branch recovers each child only after its previous writer e
   await pi.emit("session_shutdown", { type: "session_shutdown", reason: "quit" }, ctx.context);
 });
 
+for (const timing of ["before", "during"]) {
+  test(`a nested child sees each producer once (last result ${timing} the final request)`, async () => {
+    const sessionFile = join(await mkdtemp(join(tmpdir(), "pi-spine-nested-")), "child.jsonl");
+    const id = await writeChildPrefixSession({ cwd: tmpdir(), destPath: sessionFile, entries: [], birth: [1, 1] });
+    const pi = mockPi();
+    const branch = recordBranch(pi);
+    const ctx = extensionContext(id, { sessionFile, branch });
+    pi.api.exec = async (_command, args) => childReply(args, "done");
+    createPiExtension()(pi.api);
+    await pi.emit("session_start", { type: "session_start", reason: "new" }, ctx.context);
+    const record = (message) => pi.emit("message_end", { type: "message_end", message }, ctx.context);
+    let written = 0;
+    const saved = async () => {
+      await appendFile(sessionFile, branch.slice(written).map(entry => JSON.stringify(entry) + "\n").join(""));
+      written = branch.length;
+      return readChildState(sessionFile);
+    };
+
+    await record(user("assignment"));
+    await sample(pi, ctx, [{ id: "spawn", name: "spine_spawn", input: { tasks: SPAWN_TASKS } }]);
+    await until(() => pi.sent.length === 2);
+    const [[first], [second]] = pi.sent;
+    await record(first);
+    await record(first);
+    await sample(pi, ctx, [], "still waiting");
+    assert.deepEqual(await saved(), { open: 1, terminal: null });
+
+    // Pi can persist a reply before turn_end. Only the inputs at sampling_started count.
+    const reply = assistant([{ type: "text", text: "finished" }], "stop");
+    if (timing === "before") await record(second);
+    await requestContext(pi, ctx.context);
+    if (timing === "during") await record(second);
+    await record(reply);
+    const terminal = timing === "before" ? { outcome: "completed", memory: "finished" } : null;
+    assert.deepEqual(await saved(), { open: 0, terminal });
+    assert.equal(ctx.aborts, 0);
+    await pi.emit("session_shutdown", { type: "session_shutdown", reason: "quit" }, ctx.context);
+  });
+}
+
 test("resume only recovers missing arrivals, even before a request commits the recorded ones", async () => {
   const sessionFile = join(await mkdtemp(join(tmpdir(), "pi-spine-arrived-")), "parent.jsonl");
   const open = async (prefix) => {
@@ -1148,7 +1189,7 @@ test("reload hands off pending children without blocking shutdown or reading unf
   assert.equal(headless.aborts, 0);
 });
 
-test("after a restart a child continued from the dialog runs again and its arrival wakes the parent", async () => {
+test("restart asks about failed children and wakes the parent only for a child that ran again", async () => {
   const dir = await mkdtemp(join(tmpdir(), "pi-spine-spawn-continue-"));
   const sessionFile = join(dir, "parent.jsonl");
   const pi = mockPi();
@@ -1164,10 +1205,14 @@ test("after a restart a child continued from the dialog runs again and its arriv
   createPiExtension()(pi.api);
   await pi.emit("session_start", { type: "session_start", reason: "new" }, ctx.context);
   await pi.emit("message_end", { type: "message_end", message: user("request") }, ctx.context);
-  await sample(pi, ctx, [{ id: "spawn-1", name: "spine_spawn", input: { tasks: SPAWN_TASKS } }]);
-  await until(() => started === 2);
+  const tasks = [...SPAWN_TASKS, { summary: "gamma", prompt: "do gamma work" }];
+  await sample(pi, ctx, [{ id: "spawn-1", name: "spine_spawn", input: { tasks } }]);
+  await until(() => started === 3);
   const origin = branch.find((entry) => entry.message?.content?.[0]?.id === "spawn-1").id;
   await appendChildEntries(join(dir, "spine-spawn", "pi-continue", `${origin}.1.1.jsonl`), [assistant([{ type: "text", text: "alpha memory" }], "stop")]);
+  const broken = join(dir, "spine-spawn", "pi-continue", `${origin}.1.3.jsonl`);
+  await appendChildEntries(broken, [assistant([], "aborted")]);
+  SessionManager.open(broken).appendCustomEntry("spine.archive.v1", {});
   const closing = pi.emit("session_shutdown", { type: "session_shutdown", reason: "quit" }, ctx.context);
   release({ stdout: "", stderr: "", code: 0, killed: false });
   await closing;
@@ -1182,20 +1227,23 @@ test("after a restart a child continued from the dialog runs again and its arriv
   const ui = extensionContext("pi-continue", {
     sessionFile,
     branch,
-    select: async (title, choices) => {
-      asked.push(title);
+    select: async (_title, choices) => {
+      asked.push(choices);
       return choices.includes("Continue") ? "Continue" : "Abandon";
     },
     input: async () => "",
   });
   createPiExtension()(restarted.api);
   await restarted.emit("session_start", { type: "session_start", reason: "resume" }, ui.context);
-  await until(() => restarted.sent.length === 2);
+  await until(() => restarted.sent.length === 3);
   const byProducer = Object.fromEntries(restarted.sent.map(([message, options]) => [message.details.arrival.producer.join("."), [message.details.arrival, options]]));
   // Read back from its record: no run, no wake.
   assert.deepEqual(byProducer["1.1"], [{ producer: [1, 1], outcome: "completed", memory: "alpha memory" }, { deliverAs: "steer", triggerTurn: false }]);
+  // No birth prefix for Retry, and the unreadable record cannot be continued.
+  assert.deepEqual(asked.map(choices => [...choices].sort()).sort(), [["Abandon"], ["Abandon", "Continue"]]);
+  assert.equal(byProducer["1.3"][0].outcome, "errored");
+  assert.equal(byProducer["1.3"][1].triggerTurn, false);
   // Continued: it ran again, and its arrival starts the parent's next turn.
-  assert.equal(asked.length, 1);
   assert.equal(reran, 1);
   assert.equal(byProducer["1.2"][0].outcome, "completed");
   assert.equal(byProducer["1.2"][0].memory, "beta memory");

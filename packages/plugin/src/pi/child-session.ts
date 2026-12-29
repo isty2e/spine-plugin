@@ -11,12 +11,13 @@ import {
   type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
 
-import { childState, type ChildLogItem } from "@spinejit/spine-sdk/host";
+import { childState, unarrivedBirths, type ChildLogItem } from "@spinejit/spine-sdk/host";
 
-import { planPiBranch } from "./branch.js";
-import type { PiCompactionOwnership } from "./protocol.js";
+import { enteredArrivals, planPiBranch } from "./branch.js";
+import { PI_ARCHIVE_ENTRY_TYPE, type PiCompactionOwnership } from "./protocol.js";
 import { isPiHostSystemMessage, sourceObservation, type PiAgentMessage } from "./messages.js";
-import type { SpawnAcceptedDetails } from "./spawn-view.js";
+import { decodeArchiveEntry } from "./recovery.js";
+import { replayPiProjection } from "./runtime.js";
 
 export interface ChildSessionScope {
   /** The parent Pi session id; birth ids are unique only within it. */
@@ -132,31 +133,69 @@ export async function latestChildSession(
   return saved && (!latest || saved.attempt > latest.attempt) ? saved : latest ?? null;
 }
 
-/**
- * Where a child stands, read from its session file by the Spawn end rule over
- * what the child itself wrote: its active branch past the birth prefix, whose
- * length the header records.
- */
-export function readChildState(path: string): ReturnType<typeof childState> {
+/** Only a committed Spawn bears children. A failed request can explain an exit even before they return. */
+export async function readChildState(
+  path: string,
+  compactionMode?: PiCompactionOwnership,
+): Promise<ReturnType<typeof childState> & { diagnostic?: string }> {
   const session = SessionManager.open(path);
+  const branch = session.getBranch();
   const { inheritedEntryCount } = session.getHeader() as unknown as { inheritedEntryCount: number };
-  return childState(session.getBranch().slice(inheritedEntryCount).flatMap((entry) =>
-    // System messages and summaries are the host's bookkeeping, not the child's conversation.
-    sessionEntryToContextMessages(entry).filter((message) =>
-      !isPiHostSystemMessage(message) && message.role !== "compactionSummary" && message.role !== "branchSummary")
-      .map((message) => childLogItem(message as PiAgentMessage))));
+  if (!Number.isSafeInteger(inheritedEntryCount) || inheritedEntryCount < 0 || inheritedEntryCount > branch.length) {
+    throw new Error("Pi Spawn child session has an invalid inherited prefix");
+  }
+  let spawned = false;
+  let sampling: number | undefined;
+  let replyInput: number | undefined;
+  let tail: PiAgentMessage | undefined;
+  for (let i = inheritedEntryCount; i < branch.length; i++) {
+    const entry = branch[i]!;
+    if (entry.type === "custom" && entry.customType === PI_ARCHIVE_ENTRY_TYPE) {
+      const { record } = decodeArchiveEntry(entry.data);
+      if (record.type === "sampling_started") {
+        sampling = record.record.pre_boundary.ordinal;
+      } else {
+        spawned ||= record.record.executions.some(execution => execution.operation.type === "spawn");
+        sampling = undefined;
+      }
+      continue;
+    }
+    for (const message of sessionEntryToContextMessages(entry)) {
+      if (isPiHostSystemMessage(message) || message.role === "compactionSummary" || message.role === "branchSummary") continue;
+      tail = message as PiAgentMessage;
+      if (message.role === "assistant") {
+        replyInput = sampling;
+        sampling = undefined;
+      }
+    }
+  }
+  const last = childLogItem(tail);
+  const end = childState([last]);
+  if (!spawned) return end;
+
+  // Replay the full prefix to let Core assign identities and distinguish inherited births.
+  const plan = planPiBranch(session.getSessionId(), branch, compactionMode);
+  const pending = unarrivedBirths(await replayPiProjection(plan));
+  if (pending.length === 0) return end;
+
+  // A reply may already be on disk before its commit. A later arrival can
+  // discharge a delivery obligation, but cannot have informed that reply.
+  const entered = enteredArrivals(plan.sources);
+  const open = pending.filter(birth => !entered.has(birth.producer.join("."))).length;
+  if (open > 0) return { open, terminal: null, ...(last.type === "error" ? { diagnostic: last.message } : {}) };
+  if (last.type !== "reply") return end;
+  const through = replyInput ?? -1;
+  const seen = enteredArrivals(plan.sources.filter(source => source.boundary <= through));
+  return pending.every(birth => seen.has(birth.producer.join("."))) ? end : { open, terminal: null };
 }
 
-function childLogItem(message: PiAgentMessage): ChildLogItem {
-  if (message.role === "assistant" && message.stopReason === "error") {
-    // Pi's AssistantMessage leaves errorMessage optional.
-    return { type: "error", message: (message.errorMessage as string | undefined) ?? "the model request ended with stopReason error" };
-  }
-  if (message.role === "toolResult" && message.toolName === "spine_spawn" && !message.isError) {
-    return { type: "spawn", births: (message.details as SpawnAcceptedDetails).tasks.length };
+function childLogItem(message: PiAgentMessage | undefined): ChildLogItem {
+  if (message?.role !== "assistant") return { type: "other" };
+  if (message.stopReason === "error") {
+    const error = typeof message.errorMessage === "string" ? message.errorMessage : "the model request ended with stopReason error";
+    return { type: "error", message: error };
   }
   const { character } = sourceObservation(message, 0);
-  if (character.type === "arrival") return { type: "arrival" };
   if (character.type === "message" && character.role === "reply") return { type: "reply", text: character.content };
   return { type: "other" };
 }

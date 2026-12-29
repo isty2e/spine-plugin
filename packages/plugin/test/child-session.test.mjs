@@ -17,7 +17,6 @@ import {
   withChildWriter,
   writeChildPrefixSession,
 } from "../dist/pi/child-session.js";
-import { arrivalMessage } from "../dist/pi/messages.js";
 import { spawnAcceptedDetails } from "../dist/pi/spawn-view.js";
 
 test("written prefix session is a Pi-openable fork of the parent branch", async () => {
@@ -106,11 +105,6 @@ const spawnResult = (id, tasks) => ({
   role: "toolResult", toolCallId: id, toolName: "spine_spawn", content: [{ type: "text", text: "accepted" }],
   details: spawnAcceptedDetails(tasks), isError: false, timestamp: 3,
 });
-const arrival = (id, producer) => {
-  const { role: _role, ...custom } = arrivalMessage({ producer, outcome: "completed", memory: "m" });
-  return { type: "custom_message", id, timestamp: "2026-11-04T12:00:00.000Z", ...custom };
-};
-
 /** A child session as Pi writes it: one chain of entries, the prefix first. */
 async function childFile(prefix, own) {
   const chain = (entries, parentId) => entries.map((entry, index) => ({ ...entry, parentId: index === 0 ? parentId : entries[index - 1].id }));
@@ -131,20 +125,21 @@ test("a child's end is read from what it wrote after its birth prefix", async ()
   ];
   const ended = [message("c1", user("assignment")), message("c2", reply("child result"))];
   const completed = { open: 0, terminal: { outcome: "completed", memory: "child result" } };
-  assert.deepEqual(readChildState(await childFile(prefix, ended)), completed);
+  assert.deepEqual(await readChildState(await childFile(prefix, ended)), completed);
   // Pi may compact after the last reply: the summary is bookkeeping, not a message of the child's.
   const compaction = { type: "compaction", id: "c3", timestamp: "2026-11-04T12:00:00.000Z", summary: "s", firstKeptEntryId: "c1", tokensBefore: 100 };
-  assert.deepEqual(readChildState(await childFile(prefix, [...ended, compaction])), completed);
+  assert.deepEqual(await readChildState(await childFile(prefix, [...ended, compaction])), completed);
   // A child that wrote nothing has not ended, whatever its prefix ends with.
-  assert.deepEqual(readChildState(await childFile(prefix, [])), { open: 0, terminal: null });
+  assert.deepEqual(await readChildState(await childFile(prefix, [])), { open: 0, terminal: null });
 });
 
-test("a child that stops before its own children arrive has not ended", async () => {
+test("a Spawn receipt without its commit creates no children to wait for on Continue", async () => {
   const tasks = [{ summary: "X1", prompt: "a" }, { summary: "X2", prompt: "b" }];
-  const own = [message("c1", user("assignment")), message("c2", spawnCall("spawn-c")), message("c3", spawnResult("spawn-c", tasks)), message("c4", reply("waiting"))];
-  assert.deepEqual(readChildState(await childFile([], own)), { open: 2, terminal: null });
-  const arrived = [...own, arrival("c5", [1, 1]), arrival("c6", [1, 2]), message("c7", reply("X1 and X2 done"))];
-  assert.deepEqual(readChildState(await childFile([], arrived)), { open: 0, terminal: { outcome: "completed", memory: "X1 and X2 done" } });
+  const own = [
+    message("c1", user("assignment")), message("c2", spawnCall("spawn-c")), message("c3", spawnResult("spawn-c", tasks)),
+    message("c4", user("Continue")), message("c5", reply("finished")),
+  ];
+  assert.deepEqual(await readChildState(await childFile([], own)), { open: 0, terminal: { outcome: "completed", memory: "finished" } });
 });
 
 test("child continuation preserves the active session and optional guidance", () => {

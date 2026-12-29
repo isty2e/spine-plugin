@@ -283,7 +283,7 @@ export function planReplay(
 // Operations and arrivals can depend on all sources up to that point. Only
 // discard plain Pi traffic after them at a checkpoint. User numbering spans
 // checkpoints, so keep user anchors, original boundaries and the entire live tail.
-function runtimeReplayInputs(inputs: readonly ReplayItem[]): ReplayItem[] {
+export function runtimeReplayInputs(inputs: readonly ReplayItem[]): ReplayItem[] {
   const replay: ReplayItem[] = [];
   let start = 0;
   let keepThrough = -1;
@@ -395,7 +395,7 @@ function findFirstKnownThread(branch: readonly PiBranchEntry[]): string | null {
   return null;
 }
 
-function decodeArchiveEntry(value: unknown): PiSpineArchiveEntry {
+export function decodeArchiveEntry(value: unknown): PiSpineArchiveEntry {
   if (!isRecord(value) || value.schema !== PI_ADAPTER_ID) {
     throw new PiSessionRecoveryError("Pi Spine archive has an invalid adapter schema");
   }

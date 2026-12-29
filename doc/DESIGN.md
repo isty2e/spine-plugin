@@ -268,20 +268,20 @@ prefix that may hold births still unarrived; there they are inherited context
 arrivals go only to the session that bore them. An arrival already in the
 copied prefix is part of it, so the birth counts as arrived there too.
 
-A child's result is read from its own log, live and after a restart alike, by
-one rule every host shares (`childState` in the SDK). The log is the
-conversation the child wrote after the prefix it inherited; system messages
-and compaction or branch summaries are the host's bookkeeping and not part of
-it. The rule gives how many children of its own have not arrived and, once
-none has, its end: a last reply (the core's reply: it stopped by itself, with
-text and no tool call) is its memory, a last failed model request is errored
-with its error text (Pi's `errorMessage`). Anything else, such as a reply
-followed by an arrival it has not answered, or a cut-off response, has not
-ended. In Pi the log is the child session's active branch past the prefix,
-whose entry count the session header records (`inheritedEntryCount`). A child
-that exits without an end arrives errored, saying how many of its own children
-had not arrived or that it left no final reply; a nonzero exit adds its stderr
-to any end.
+A child returns its last reply (a stop with text and no tool call) only after
+it has seen all its own children's results. A last failed request supplies its
+diagnostic, not memory. System messages and compaction or branch summaries do
+not count. A reply followed by an arrival, or a cut-off response, is not an
+end.
+
+Pi reads the active branch after the inherited prefix (`inheritedEntryCount`),
+both at exit and on restart. A tool receipt is not a birth. If the child
+committed a Spawn, Pi replays the branch to identify the producers it still
+has to join. Each producer counts once. A result can be on disk before Core
+joins it, and a reply can be saved before its commit. For such a reply only
+results in the input at `sampling_started` count. If a child exits without
+an end, Pi reports a failed request's diagnostic, outstanding children or a
+missing final reply. A nonzero exit adds its stderr to any end.
 
 With a UI, a failed child enters a per-child recovery prompt: `Continue` reuses
 the same child session history, `Retry` starts a new attempt from the birth
@@ -289,11 +289,12 @@ prefix, and `Abandon` delivers the failure. `Continue` first validates the
 existing session header, identity, and active branch through Pi's session
 loader and Spine replay preflight. If the parent restarts, each child's newest
 session file is read as its first attempt, without running again: a child that
-had ended arrives as it ended, one that had not arrives aborted. Either failure
-is offered `Continue` or `Abandon` (only `Abandon` without a UI), since the
-birth prefix is not kept outside the child session. An arrival read back this
-way does not wake the parent; a child that runs again after `Continue` wakes
-it when it arrives, like any running child.
+had ended arrives as it ended, one that had not arrives aborted. After a
+restart there is no independent birth prefix for `Retry`. The prompt offers
+`Continue` or `Abandon` for a readable session, only `Abandon` for a missing
+or unreadable one. Without a UI, failures are delivered directly. An arrival
+read back without running the child does not wake the parent. A child that
+runs again after `Continue` wakes it when it arrives, like any running child.
 
 An arrival is held until it is in the session. After a Stop, Pi drops queued
 steering messages, so the held arrivals that never reached the session are
