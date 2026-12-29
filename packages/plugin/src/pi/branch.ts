@@ -13,6 +13,19 @@ import { arrivalOf, type PiAgentMessage } from "./messages.js";
 import { PI_COMPACT_ENTRY_TYPE, type PiCompactionOwnership } from "./protocol.js";
 import { PiSessionRecoveryError, planReplay, type PiBranchEntry, type PiReplaySource } from "./recovery.js";
 
+// A validated compact barrier has strictly increasing replacement boundaries;
+// each later source advances by one. Edits may hide entries without renumbering them.
+export function lowerBound(sources: readonly { boundary: number }[], boundary: number): number {
+  let low = 0;
+  let high = sources.length;
+  while (low < high) {
+    const mid = Math.floor((low + high) / 2);
+    if (sources[mid]!.boundary < boundary) low = mid + 1;
+    else high = mid;
+  }
+  return low;
+}
+
 export function planPiBranch(
   currentSessionId: string,
   branch: readonly PiBranchEntry[],
