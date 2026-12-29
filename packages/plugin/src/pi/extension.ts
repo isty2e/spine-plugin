@@ -2189,12 +2189,20 @@ function hostCompactionReplacements(
   if (committed.length === 1) return { messages, entryIds };
 
   // Use Pi's actual retained range, not the cut proposed before the host ran.
-  const kept = new Map(committed.slice(1).map(entry => [entry.sourceEntry.id, entry.messages]));
-  const previous = buildSessionProjection(before).entries;
+  const kept = new Set(committed.slice(1).map(entry => entry.sourceEntry.id));
+  const previous = buildSessionProjection(before).entries.map(entry => {
+    const source = entry.sourceEntry;
+    if (entry.messages.length || (source.type !== "message" && source.type !== "custom_message")) return entry;
+    // A Pi edit hides the contents, not the source. Keep a place for a later
+    // edit without copying the removed text into Spine's checkpoint. The
+    // core plan still decides which sources survive a fold.
+    const messages = sessionEntryToContextMessages(source).map(message => ({ ...message, content: [] }));
+    return { sourceEntry: source, messages };
+  });
   for (const { pos, item, withoutReasoning } of placeMessages(session, previous, sources)) {
-    const at = previous[pos]!.sourceEntry.id;
-    const raw = kept.get(at);
-    if (!raw || item.message.role === "compactionSummary") continue;
+    const { sourceEntry, messages: raw } = previous[pos]!;
+    const at = sourceEntry.id;
+    if (!kept.has(at) || item.message.role === "compactionSummary") continue;
     if ("entryId" in item) {
       // Carry the editable original, without the previous epoch's user labels.
       for (const message of raw) {

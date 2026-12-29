@@ -216,12 +216,15 @@ projection, and returns `undefined`; during `session_compact`, it writes the
 anchored `spine.compact.v1` barrier against the persisted compaction entry.
 
 When a host checkpoint keeps part or all of a folded node, Spine keeps
-the folded messages on that side of the saved cut. Context edits to retained
-messages apply when Pi supplies that history. The session file keeps the
-original Pi entries.
-If there's no matching Spine record (for example, Pi compacted while Spine
-was off or stopped before Spine recorded the fold), Spine adopts Pi's own
-retained messages on recovery.
+the folded messages on that side of the saved cut. The original Pi entries
+stay in the session file. When Pi supplies the history, you can edit a
+retained message or restore one you deleted before compaction. Editing
+the contents of a folded node doesn't reopen it.
+
+If Pi compacted while Spine was off or stopped before Spine recorded the
+fold, Spine adopts the messages Pi showed at the checkpoint. That excludes
+messages already deleted at the time. Older Spine checkpoints can also
+omit those messages. To restore one in either case, branch before the cut.
 
 Constraints in `"host"` mode:
 

@@ -1741,6 +1741,42 @@ test("host checkpoints keep folded memory at the committed cut across edits, rel
   }
 });
 
+test("a later Pi edit can restore a retained source but not the inside of a fold", async (t) => {
+  let keep;
+  const h = await startWith("restore-removed", () => ({
+    compaction: { summary: "checkpoint", firstKeptEntryId: keep, tokensBefore: 100 },
+  }));
+  t.after(() => h.emit("session_shutdown"));
+  await h.recordMessageEnd(user("older"));
+  const task = await h.recordMessageEnd(user("old task"));
+  keep = task.id;
+  await closedNode(h, "B", { next: true });
+  const call = h.branch.find(e => e.message?.content?.[0]?.id === "B-c");
+  const result = h.branch.find(e => e.message?.toolCallId === "B-c");
+  const hidden = h.branch.find(e => e.message?.toolName === "read");
+  const later = await h.recordMessageEnd(user("later"));
+  for (const entry of [task, call, result, hidden]) h.edit(entry, null);
+  await compactAt(h, later.id);
+  const omitted = await h.runTurn([], "answer");
+  assert.doesNotMatch(JSON.stringify(omitted), /old task|B-c|RAW_B/);
+
+  h.edit(task, { content: "restored task" });
+  h.edit(call, { content: [{ type: "thinking", thinking: "old reasoning" }, ...call.message.content] });
+  h.edit(result, { content: "restored result" });
+  h.edit(hidden, { content: "still hidden" });
+  const check = messages => {
+    const text = JSON.stringify(messages);
+    assert.match(text, /restored task[^]*MEM_B[^]*B-c[^]*restored result[^]*later/);
+    assert.doesNotMatch(text, /still hidden|old reasoning|old task/);
+  };
+  check(await h.runTurn([], "restored"));
+  await h.emit("session_start", { reason: "reload" });
+  check(await h.runTurn([], "after reload"));
+  await compactAt(h, later.id);
+  check(await h.runTurn([], "after second compaction"));
+  assert.equal(h.aborts, 0);
+});
+
 test("a provider replaying the retained window gets the checkpoint and only the new conversation", async (t) => {
   const h = createHarness();
   let replays = false;
