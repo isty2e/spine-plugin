@@ -202,6 +202,11 @@ shares the output budget: a smaller reserve-derived cap can end a request before
 any summary text is produced. Empty, failed, and aborted summaries still cancel
 compaction without replacing the session context.
 
+Spine summarizes the entire folded conversation. If a turn is still in
+progress, it keeps the messages from that turn that Pi still shows in the
+retained range. To restore a message already deleted at that point, branch
+before the checkpoint.
+
 ## Host-managed compaction
 
 Pass `compaction: "host"` to `createPiExtension({ compaction: "host" })` (from
@@ -354,9 +359,10 @@ A native checkpoint is opaque. A different compactor may have sent the
 original tool output even if Spine now shows only a memory. If a saved
 edit changes a retained Pi message, even inside a fold, the wrapper stops
 native replay and further native compaction rather than risk sending the
-old version. Undo the edit and reload, branch before the checkpoint, or,
-if a portable summary is available, switch to a route that uses it and
-reload. Edits to newer messages work on either route.
+old version. Restore the original content with another context edit and
+reload, or branch before the checkpoint. If a portable summary is available,
+you can also switch to a route that uses it and reload. Edits to newer
+messages work on either route.
 
 A child started from the packaged extension file cannot receive the function; it
 uses `"host"`.
