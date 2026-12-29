@@ -1835,20 +1835,6 @@ async function compactionView(
     && turnStartIndex < firstKeptIndex;
   const historyEnd = hasSplitTurn ? turnStartIndex : firstKeptIndex;
 
-  const entryIndexById = new Map<string, number>();
-  for (let index = 0; index < projectedEntries.length; index += 1) {
-    entryIndexById.set(projectedEntries[index]!.sourceEntry.id, index);
-  }
-
-  const boundaryToEntryIndex = new Map<number, number>();
-  for (const source of replaySources) {
-    if (source.entryId === null) continue;
-    const entryIndex = entryIndexById.get(source.entryId);
-    if (entryIndex !== undefined) {
-      boundaryToEntryIndex.set(source.boundary, entryIndex);
-    }
-  }
-
   const cells = materializeCellsFromBranch(session.latestContext, session.bindings, projectedEntries, replaySources);
   const messages: FoldedMessage[] = [];
   // The entry each message Spine wrote stands at. Its covered entries cannot tell:
@@ -1856,28 +1842,17 @@ async function compactionView(
   const standsAt = new Map<FoldedMessage, string>();
   const partAt = (pos: number): FoldedMessage["part"] =>
     pos < historyEnd ? "history" : pos < firstKeptIndex ? "turnPrefix" : "kept";
-  // An entry that is still a message of its own is not covered by the node around it.
-  const ownEntryIds = new Set(cells.flatMap((item) => item.entryId ?? []));
+  const { locate, lastProjectedPos } = indexCompactionSources(
+    replaySources, projectedEntries, cells, session.latestContext.projection,
+  );
 
   let lastPos = boundaryStart;
-  let maxCoveredPos = prevCompactionIndex;
-  const projectionLastBoundary = session.latestContext.projection.last_boundary;
-  if (projectionLastBoundary !== null) {
-    const pos = boundaryToEntryIndex.get(projectionLastBoundary);
-    if (pos !== undefined) maxCoveredPos = Math.max(maxCoveredPos, pos);
-  }
+  let maxCoveredPos = Math.max(prevCompactionIndex, lastProjectedPos ?? -1);
 
   for (const item of cells) {
     if (isPiHostSystemMessage(item.message)) continue;
 
-    const range = resolveCellEntryRange(
-      item,
-      entryIndexById,
-      replaySources,
-      boundaryToEntryIndex,
-      session.latestContext.projection,
-      lastPos,
-    );
+    const range = locate(item, lastPos);
     if (range.endPos !== undefined) {
       maxCoveredPos = Math.max(maxCoveredPos, range.endPos);
     }
@@ -1897,11 +1872,7 @@ async function compactionView(
       messages.push({ part, entryId: item.entryId, message });
       continue;
     }
-    const span = projectedSpan(item.cell, session.latestContext.projection);
-    const covered = replaySources.flatMap(({ boundary, entryId }) =>
-      span !== undefined && boundary >= span.start && boundary <= span.end && entryId !== null && !ownEntryIds.has(entryId)
-        ? [entryId] : []);
-    const written: FoldedMessage = { part, coveredEntryIds: [...new Set(covered)], message };
+    const written: FoldedMessage = { part, coveredEntryIds: range.covered, message };
     standsAt.set(written, projectedEntries[range.pos]!.sourceEntry.id);
     messages.push(written);
   }
@@ -1941,7 +1912,9 @@ function foldedBranch(
     }
     const at = standsAt.get(item)!;
     const side = own.has(at) ? after : before;
-    side.set(at, [...(side.get(at) ?? []), item]);
+    const group = side.get(at);
+    if (group) group.push(item);
+    else side.set(at, [item]);
     for (const id of item.coveredEntryIds) if (sinceCheckpoint.has(id)) covered.add(id);
   }
   const folded: SessionEntry[] = [];
@@ -1966,7 +1939,7 @@ function foldedBranch(
 /** The stretch of the session, both ends included, that a message Spine wrote stands for. */
 function projectedSpan(
   cell: MaterializedPiContextCell["cell"],
-  projection: SpineProjection,
+  nodes: ReadonlyMap<string, SpineProjection["nodes"][number]>,
 ): { start: number; end: number } | undefined {
   if (cell.type === "source") return undefined;
   if ("MemorySlot" in cell.item) {
@@ -1975,81 +1948,70 @@ function projectedSpan(
     if ("Birth" in slot) return slot.Birth.source;
   }
   if ("SyntheticNode" in cell.item) {
-    const nodeId = cell.item.SyntheticNode.node_id;
-    const node = projection.nodes.find((candidate) => sameNumberArray(candidate.id, nodeId));
+    const node = nodes.get(cell.item.SyntheticNode.node_id.join("."));
     if (node !== undefined) return { start: node.start, end: node.end ?? Number.MAX_SAFE_INTEGER };
   }
   return undefined;
 }
 
-function resolveCellEntryRange(
-  item: MaterializedPiContextCell,
-  entryIndexById: ReadonlyMap<string, number>,
-  replaySources: readonly PiReplaySource[],
-  boundaryToEntryIndex: ReadonlyMap<number, number>,
+// A validated compact barrier has strictly increasing replacement boundaries;
+// each later source advances by one. Edits may hide entries without renumbering them.
+function lowerBound(sources: readonly { boundary: number }[], boundary: number): number {
+  let low = 0;
+  let high = sources.length;
+  while (low < high) {
+    const mid = Math.floor((low + high) / 2);
+    if (sources[mid]!.boundary < boundary) low = mid + 1;
+    else high = mid;
+  }
+  return low;
+}
+
+function indexCompactionSources(
+  sources: readonly PiReplaySource[],
+  projected: readonly ProjectedSessionEntry[],
+  cells: readonly MaterializedPiContextCell[],
   projection: SpineProjection,
-  fallbackPos: number,
-): { pos: number | undefined; endPos: number | undefined } {
-  if (item.cell.type === "source") {
-    const pos = item.entryId === null ? undefined : entryIndexById.get(item.entryId);
-    return { pos, endPos: pos };
+) {
+  const entryIndex = new Map(projected.map((entry, index) => [entry.sourceEntry.id, index]));
+  const nodes = new Map(projection.nodes.map(node => [node.id.join("."), node]));
+  const own = new Set(cells.flatMap(item => item.entryId ?? []));
+  const positions: { boundary: number; pos: number }[] = [];
+  const coverable: { boundary: number; entryId: string }[] = [];
+  let lastProjectedPos: number | undefined;
+  for (const { boundary, entryId } of sources) {
+    if (entryId === null) continue;
+    const pos = entryIndex.get(entryId);
+    if (pos !== undefined) positions.push({ boundary, pos });
+    if (boundary === projection.last_boundary) lastProjectedPos = pos;
+    // A message that still speaks for itself (e.g. spine_next) is never covered.
+    if (!own.has(entryId)) coverable.push({ boundary, entryId });
   }
-  const content = item.cell.item;
-  if ("MemorySlot" in content) {
-    const slot = content.MemorySlot;
-    if ("Summary" in slot) {
-      const span = findSpanEntryRange(replaySources, entryIndexById, slot.Summary.source.start, slot.Summary.source.end);
-      return span.pos === undefined ? { pos: fallbackPos, endPos: undefined } : span;
-    }
-    if ("Birth" in slot) {
-      const span = findSpanEntryRange(replaySources, entryIndexById, slot.Birth.source.start, slot.Birth.source.end);
-      return span.pos === undefined ? { pos: fallbackPos, endPos: undefined } : span;
-    }
-  }
-  if ("SyntheticNode" in content) {
-    const nodeId = content.SyntheticNode.node_id;
-    const node = projection.nodes.find((candidate) => sameNumberArray(candidate.id, nodeId));
-    if (node !== undefined) {
-      const direct = boundaryToEntryIndex.get(node.start);
-      if (direct !== undefined) return { pos: direct, endPos: direct };
-      const span = findSpanEntryRange(
-        replaySources,
-        entryIndexById,
-        node.start,
-        node.end ?? Number.MAX_SAFE_INTEGER,
-      );
-      if (span.pos !== undefined) return { pos: span.pos, endPos: span.pos };
-    }
-  }
-  return { pos: fallbackPos, endPos: undefined };
-}
 
-function findSpanEntryRange(
-  replaySources: readonly PiReplaySource[],
-  entryIndexById: ReadonlyMap<string, number>,
-  start: number,
-  end: number,
-): { pos: number | undefined; endPos: number | undefined } {
-  let first: number | undefined;
-  let last: number | undefined;
-  for (const source of replaySources) {
-    if (source.boundary < start) continue;
-    if (source.boundary >= end) break;
-    if (source.entryId === null) continue;
-    const index = entryIndexById.get(source.entryId);
-    if (index === undefined) continue;
-    if (first === undefined) first = index;
-    last = index;
-  }
-  return { pos: first, endPos: last };
-}
+  function locate({ cell, entryId }: MaterializedPiContextCell, fallback: number) {
+    if (cell.type === "source") {
+      const pos = entryId === null ? undefined : entryIndex.get(entryId);
+      return { pos, endPos: pos, covered: [] };
+    }
+    const span = projectedSpan(cell, nodes);
+    if (span === undefined) return { pos: fallback, endPos: undefined, covered: [] };
 
-function sameNumberArray(left: readonly number[], right: readonly number[]): boolean {
-  if (left.length !== right.length) return false;
-  for (let index = 0; index < left.length; index += 1) {
-    if (left[index] !== right[index]) return false;
+    // Placement uses [start, end). A descriptor prefers its exact start,
+    // otherwise the first mapped position in the span. Coverage includes end.
+    const first = positions[lowerBound(positions, span.start)];
+    const descriptor = "SyntheticNode" in cell.item;
+    const pos = first && (first.boundary < span.end || (descriptor && first.boundary === span.start))
+      ? first.pos : undefined;
+    const endPos = descriptor || pos === undefined ? pos : positions[lowerBound(positions, span.end) - 1]!.pos;
+    const covered = new Set<string>();
+    for (let i = lowerBound(coverable, span.start); i < coverable.length; i++) {
+      const source = coverable[i]!;
+      if (source.boundary > span.end) break;
+      covered.add(source.entryId);
+    }
+    return { pos: pos ?? fallback, endPos, covered: [...covered] };
   }
-  return true;
+  return { locate, lastProjectedPos };
 }
 
 function isTurnStartMessage(message: PiAgentMessage): boolean {
