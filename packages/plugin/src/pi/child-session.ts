@@ -237,11 +237,12 @@ export async function readChildSession(
   }
 
   const records: FileEntry[] = [header];
-  const owned = new Map<string, boolean>();
+  // Null marks entries outside the child's own history, including the inherited prefix.
+  const childPositions = new Map<string, number | null>();
   function readEntry(i: number) {
     const entry = JSON.parse(lines[i]!) as FileEntry;
     if (entry.type === "session" || typeof entry.type !== "string" || typeof entry.id !== "string" ||
-        !entry.id || owned.has(entry.id) || (entry.parentId !== null && !owned.has(entry.parentId))) {
+        !entry.id || childPositions.has(entry.id) || (entry.parentId !== null && !childPositions.has(entry.parentId))) {
       throw new Error("Invalid Pi Spawn child session ancestry");
     }
     records.push(entry);
@@ -253,19 +254,19 @@ export async function readChildSession(
     const entry = readEntry(i);
     if (entry.parentId !== leaf) throw new Error("Pi Spawn inherited prefix is not a chain");
     leaf = entry.id;
-    owned.set(entry.id, false);
+    childPositions.set(entry.id, null);
   }
   if (header.spawn && header.spawn.inheritedLeaf !== leaf) throw new Error("Pi Spawn inherited prefix changed");
 
   for (let i = inherited + 1; i < lines.length; i++) {
     const entry = readEntry(i);
-    const ours = entry.parentId === leaf || (entry.parentId !== null && owned.get(entry.parentId) === true);
-    owned.set(entry.id, ours);
+    const ours = entry.parentId === leaf || (entry.parentId !== null && childPositions.get(entry.parentId) != null);
+    childPositions.set(entry.id, ours ? i : null);
     if (ours) onChildEntry(entry, i);
   }
-  if (records.length > inherited + 1 && !owned.get(records.at(-1)!.id)) {
+  if (records.length > inherited + 1 && childPositions.get(records.at(-1)!.id) == null) {
     throw new Error("Pi Spawn child left its inherited prefix");
   }
   const branch = SessionManager.inMemory(header.cwd, undefined, records).getBranch();
-  return { id: header.id, inherited, branch, recordCount: records.length };
+  return { id: header.id, inherited, branch, recordCount: records.length, childPositions };
 }

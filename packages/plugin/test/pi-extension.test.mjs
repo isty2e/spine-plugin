@@ -1307,7 +1307,15 @@ test("a saved assignment is not reissued, and requesting Continue alone cannot w
   const pi = mockPi();
   const branch = recordBranch(pi);
   const ctx = extensionContext("parent", { sessionFile, branch });
-  pi.api.exec = async (_command, args) => childEnded(args, { ...assistant([], "error"), errorMessage: "first model failed" });
+  let alpha;
+  pi.api.exec = async (_command, args) => {
+    const exit = await childEnded(args, { ...assistant([], "error"), errorMessage: "first model failed" });
+    if (args.at(-1).includes("do alpha work")) {
+      const child = SessionManager.open(args[args.indexOf("--session") + 1]);
+      alpha = { child, assignmentId: child.getBranch().at(-2).id };
+    }
+    return exit;
+  };
   createPiExtension()(pi.api);
   await pi.emit("session_start", { type: "session_start", reason: "new" }, ctx.context);
   await pi.emit("message_end", { type: "message_end", message: user("request") }, ctx.context);
@@ -1319,15 +1327,20 @@ test("a saved assignment is not reissued, and requesting Continue alone cannot w
   const seen = new Map();
   const launches = [];
   const prompts = [];
+  const guidance = [];
   const ui = extensionContext("parent", {
     sessionFile, branch,
     select: async (title, choices) => {
       const id = title.match(/1\.\d+/)[0];
       if ((seen.get(id) ?? 0) >= 2 || !choices.includes("Continue")) return "Abandon";
+      if (id === "1.1" && !seen.has(id)) alpha.child.appendContextEdit(alpha.assignmentId, null);
       seen.set(id, (seen.get(id) ?? 0) + 1);
       return "Continue";
     },
-    input: async () => "only finish what remains",
+    input: async title => {
+      guidance.push(title);
+      return "only finish what remains";
+    },
   });
   restarted.api.exec = async (_command, args) => {
     prompts.push(args.at(-1));
@@ -1337,6 +1350,7 @@ test("a saved assignment is not reissued, and requesting Continue alone cannot w
     childInvocation: ({ producer, sessionId }) => {
       launches.push({ producer, sessionId });
       if (producer === "1.2" || seen.get(producer) === 1) throw new Error("launcher unavailable");
+      alpha.child.appendContextEdit(alpha.assignmentId, { content: "revised task" });
       return { command: "fixture" };
     },
   })(restarted.api);
@@ -1352,7 +1366,72 @@ test("a saved assignment is not reissued, and requesting Continue alone cannot w
   assert.equal(prompts.length, 1);
   assert.match(prompts[0], /only finish what remains/);
   assert.doesNotMatch(prompts[0], /do alpha work/);
+  assert.equal(guidance.length, 4);
+  assert.equal(guidance.filter(title => /assignment.*absent/i.test(title)).length, 2);
+  assert.ok(guidance.every(title => !title.includes("do alpha work")));
+  assert.ok(ui.notifications.some(([message]) => /1\.1.*edited assignment/i.test(message)));
   await restarted.emit("session_shutdown", { type: "session_shutdown", reason: "quit" }, ui.context);
+});
+
+test("a failed Continue cannot take its result or its primary diagnostic from a previous run", async () => {
+  const pi = mockPi();
+  const branch = recordBranch(pi);
+  const sessionFile = join(await mkdtemp(join(tmpdir(), "pi-spine-diagnostic-")), "parent.jsonl");
+  const previous = "saved failure: " + "x".repeat(5000);
+  const questions = new Map();
+  const firstQuestions = [];
+  const ctx = extensionContext("diagnostic", {
+    sessionFile, branch,
+    select: async (title) => {
+      const id = title.match(/1\.\d+/)[0];
+      const prior = questions.get(id);
+      if (!prior) firstQuestions.push(title);
+      questions.set(id, title);
+      if (prior && id === "1.2") throw new Error("dialog failed: " + "x".repeat(5000));
+      return prior ? "Abandon" : "Continue";
+    },
+    input: async () => "",
+  });
+  createPiExtension({
+    childInvocation: async ({ mode, producer, sessionPath }) => {
+      if (mode === "continue" && producer === "1.2") {
+        // The child file may advance while the parent is still preparing Continue.
+        await appendChildEntries(sessionPath, [assistant([{ type: "text", text: "older reply" }], "stop")]);
+      }
+      return { command: mode === "initial" ? "initial" : producer };
+    },
+  })(pi.api);
+  pi.api.exec = async (command, args) => {
+    if (command === "initial") {
+      return childEnded(args, { ...assistant([], "error"), errorMessage: previous },
+        { stderr: "initial process failed", code: 1 });
+    }
+    if (command === "1.1") throw new Error("dispatch failed: rejection");
+    // Work on a side branch cannot turn the earlier reply into this execution's result.
+    const child = SessionManager.open(args[args.indexOf("--session") + 1]);
+    const previousLeaf = child.getLeafId();
+    child.appendMessage(assistant([{ type: "text", text: "unselected" }], "stop"));
+    child.branch(previousLeaf);
+    child.appendCustomEntry("fixture:branch", {});
+    return { code: 1, stdout: "", stderr: "dispatch failed: exit" };
+  };
+  await pi.emit("session_start", { type: "session_start", reason: "new" }, ctx.context);
+  await pi.emit("message_end", { type: "message_end", message: user("request") }, ctx.context);
+  await sample(pi, ctx, [{ id: "spawn", name: "spine_spawn", input: { tasks: SPAWN_TASKS } }]);
+  await until(() => pi.sent.length === 2);
+  assert.equal(firstQuestions.length, 2);
+  for (const title of firstQuestions) assert.match(title, /initial process failed/);
+  for (const [id, cause] of [["1.1", "rejection"], ["1.2", "exit"]]) {
+    const detail = "dispatch failed: " + cause;
+    assert.ok(questions.get(id).includes(detail));
+    const result = pi.sent.map(([m]) => m.details.arrival).find(a => a.producer.join(".") === id);
+    assert.equal(result.outcome, "errored");
+    assert.ok(result.diagnostic.includes(detail));
+    if (id === "1.1") assert.match(result.diagnostic, /saved failure/);
+    else assert.match(result.diagnostic, /dialog failed/);
+    assert.equal(result.memory, undefined);
+  }
+  await pi.emit("session_shutdown", { type: "session_shutdown", reason: "quit" }, ctx.context);
 });
 
 test("failed launchers leave valid fresh sessions available to Continue, with one dialog at a time", async () => {
@@ -1361,9 +1440,11 @@ test("failed launchers leave valid fresh sessions available to Continue, with on
   const branch = recordBranch(pi);
   const attempts = new Map();
   const dialogs = [];
+  const failures = [];
   const ctx = extensionContext("setup", {
     sessionFile, branch,
-    select: async (_title, choices) => {
+    select: async (title, choices) => {
+      failures.push(title);
       dialogs.push(choices);
       return dialogs.length <= 3 && choices.includes("Continue") ? "Continue" : "Abandon";
     },
@@ -1378,7 +1459,7 @@ test("failed launchers leave valid fresh sessions available to Continue, with on
     childInvocation: ({ mode, producer, sessionId }) => {
       if (mode === "initial") {
         attempts.set(producer, sessionId);
-        throw new Error("temporary launcher failure");
+        throw new Error(producer === "1.1" ? "" : "   ");
       }
       if (attempts.get(producer) !== sessionId) throw new Error("changed session");
       return { command: "fixture" };
@@ -1391,6 +1472,7 @@ test("failed launchers leave valid fresh sessions available to Continue, with on
   await until(() => pi.sent.length === 2);
   const options = ["Continue", "Retry", "Abandon"];
   assert.deepEqual(dialogs, [options, "guidance", options, "guidance"]);
+  for (const title of failures) assert.match(title, /prepar.*launch/i);
   assert.ok(pi.sent.every(([m, opts]) => m.details.arrival.memory === "done" && opts.triggerTurn));
   await pi.emit("session_shutdown", { type: "session_shutdown", reason: "quit" }, ctx.context);
 });

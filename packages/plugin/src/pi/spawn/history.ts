@@ -1,4 +1,6 @@
-import { sessionEntryToContextMessages } from "@earendil-works/pi-coding-agent";
+import { isDeepStrictEqual } from "node:util";
+
+import { buildSessionProjection, sessionEntryToContextMessages, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import type { SamplingArchiveRecord } from "@spinejit/spine-sdk";
 import { unarrivedBirths, type SpawnChildTerminal } from "@spinejit/spine-sdk/host";
 
@@ -26,17 +28,36 @@ interface ChildEnd {
   diagnostic?: string;
 }
 
-/** Pi's assignment is the first user input after the inherited prefix. Context edits don't undo its receipt. */
-export async function readChildHistory(
+export type AssignmentContext = "unreceived" | "present" | "edited" | "absent";
+
+function assignmentContext(branch: SessionEntry[], id: string | undefined): AssignmentContext {
+  if (id === undefined) return "unreceived";
+  const at = branch.findIndex(entry => entry.id === id);
+  if (at < 0) return "absent";
+  // No checkpoint or edit before this message can affect it.
+  if (!branch.some((e, i) => i > at && (e.type === "compaction" || (e.type === "context_edit" && e.targetId === id)))) {
+    return "present";
+  }
+  const projected = buildSessionProjection(branch).entries.find(e => e.sourceEntry.id === id);
+  if (!projected?.messages.length) return "absent";
+  return isDeepStrictEqual(projected.messages, sessionEntryToContextMessages(projected.sourceEntry)) ? "present" : "edited";
+}
+
+interface Activity {
+  from: number;
+  observedWork: () => void;
+}
+
+/** Pi's assignment is the first user input after the inherited prefix. Edits don't undo receipt. */
+export async function readChildInputs(
   path: string,
-  compactionMode?: PiCompactionOwnership,
   expected?: ChildOwner & { id?: string },
-  activity?: { from: number; observedWork: () => void },
+  activity?: Activity,
 ) {
-  let assigned = false;
-  const { id, branch, inherited, recordCount } = await readChildSession(path, expected, (entry, position) => {
+  let assignmentId: string | undefined;
+  const session = await readChildSession(path, expected, (entry, position) => {
     // Receipt and execution survive changing the active branch. A result belongs only to that branch.
-    if (entry.type === "message" && entry.message.role === "user") assigned = true;
+    if (entry.type === "message" && entry.message.role === "user") assignmentId ??= entry.id;
     if (!activity || position < activity.from) return;
     if ((entry.type === "message" && entry.message.role === "assistant") ||
         (entry.type === "custom" && entry.customType === PI_ARCHIVE_ENTRY_TYPE &&
@@ -44,10 +65,21 @@ export async function readChildHistory(
       activity.observedWork();
     }
   });
+  return { ...session, assignment: assignmentContext(session.branch, assignmentId) };
+}
+
+export async function readChildHistory(
+  path: string,
+  compactionMode?: PiCompactionOwnership,
+  expected?: ChildOwner & { id?: string },
+  activity?: Activity,
+) {
+  const { id, branch, inherited, recordCount, childPositions, assignment } = await readChildInputs(path, expected, activity);
   const plan = planPiBranch(id, branch, compactionMode);
   let spawned = false;
   let sampling: number | undefined;
   let replyInput: number | undefined;
+  let replyPosition: number | undefined;
   let tail: PiAgentMessage | undefined;
   for (let i = inherited; i < branch.length; i++) {
     const entry = branch[i]!;
@@ -61,6 +93,7 @@ export async function readChildHistory(
       if (isPiHostSystemMessage(message) || message.role === "compactionSummary" || message.role === "branchSummary") continue;
       tail = message as PiAgentMessage;
       if (message.role === "assistant") {
+        replyPosition = childPositions.get(entry.id) ?? undefined;
         replyInput = sampling;
         sampling = undefined;
       }
@@ -68,7 +101,7 @@ export async function readChildHistory(
   }
   const terminal = lastResponse(tail);
   const end: ChildEnd = spawned ? await checkDescendants(plan, terminal, replyInput) : { open: 0, terminal };
-  return { id, assigned, end, recordCount };
+  return { id, assignment, end, recordCount, replyPosition };
 }
 
 async function checkDescendants(

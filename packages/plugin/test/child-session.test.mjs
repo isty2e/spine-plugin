@@ -213,20 +213,29 @@ test("child continuation preserves the active session and optional guidance", ()
   assert.match(prompt, /end with a final reply that holds the complete terminal memory/);
 });
 
-test("only input after the parent prefix establishes assignment receipt, regardless of wording", async () => {
+test("assignment receipt survives edits and branch changes independently of the active input", async () => {
   const child = await owner();
   const path = childSessionPath(child.scope, child.birth);
   const entries = [{ ...message("p1", user("assignment")), parentId: null }];
   const id = await writeChildPrefixSession({ ...child, cwd: "/tmp/project", prefix: childPrefix(entries) });
-  assert.equal((await readChildHistory(path, "spine", { ...child, id })).assigned, false);
+  const context = async (mode = "spine") => (await readChildHistory(path, mode, { ...child, id })).assignment;
+  assert.equal(await context(), "unreceived");
   const session = SessionManager.open(path);
   const target = session.appendMessage(user("reworded by the user"));
+  assert.equal(await context(), "present");
   session.appendContextEdit(target, null);
-  assert.equal((await readChildHistory(path, "spine", { ...child, id })).assigned, true);
+  assert.equal(await context(), "absent");
+  session.appendContextEdit(target, { content: "revised task" });
+  assert.equal(await context(), "edited");
+  session.appendContextEdit(target, { content: "reworded by the user" });
+  assert.equal(await context(), "present");
+  const latest = session.appendMessage(user("Continue"));
+  session.appendCompaction("task summary", latest, 100);
+  assert.equal(await context("host"), "absent");
   session.branch("p1");
-  session.appendCustomEntry("note", {});
+  session.appendMessage(user("Continue"));
   const moved = await readChildHistory(path, "spine", { ...child, id });
-  assert.equal(moved.assigned, true);
+  assert.equal(moved.assignment, "absent");
   assert.equal(moved.end.terminal, null);
   await assert.rejects(readChildHistory(path, "spine", { ...child, id: "wrong-session" }), /identity changed/);
   await assert.rejects(readChildHistory(path, "spine", { ...child, attempt: 1 }), /belong/);

@@ -282,9 +282,21 @@ both at exit and on restart. A tool receipt is not a birth. If the child
 committed a Spawn, Pi replays the branch to identify the producers it still
 has to join. Each producer counts once. A result can be on disk before Core
 joins it, and a reply can be saved before its commit. For such a reply only
-results in the input at `sampling_started` count. If a child exits without
-an end, Pi reports a failed request's diagnostic, outstanding children or a
-missing final reply. A nonzero exit adds its stderr to any end.
+results in the input at `sampling_started` count.
+
+Known limitation: a Pi context edit can hide an arrival without removing
+it from the session log. Spine can then accept a reply even if the child
+never received that result in a model request.
+
+For a live execution, only a reply appended to the active branch after
+dispatch can supply its result. If the child exits without an end, Pi
+reports a failed request's diagnostic, outstanding children or a missing
+final reply. When recovery is needed, the dialog and the failure message
+put launch and process errors first, then session details as space permits.
+
+A valid reply still counts if the process later exits nonzero. In that
+case, `details.arrival.diagnostic` records the process error. The displayed
+message and the parent's model input contain the child's memory only.
 
 Each attempt has its own Pi session file. New paths use the full parent
 session ID and file path, sampling entry ID and producer ID. The header
@@ -306,7 +318,11 @@ directly. With a UI, it asks about one failure at a time:
   the session. Spine checks it again before dispatch. Only a child with no
   user input of its own gets the original assignment again. Spine checks
   for that input across all branches of the child session, even if a context
-  edit or a branch change hid the assignment.
+  edit or a branch change hid the assignment. Before asking for guidance,
+  Spine checks whether Pi still shows the original message. It flags a
+  missing or edited assignment so you can add any details the child needs.
+  If that status changes before dispatch, Spine notifies you without
+  asking for confirmation.
 - `Retry` starts a new session from the independent snapshot taken at birth.
   Until the job ends, the parent remembers which session ID it assigned
   to each attempt, even if it couldn't read the file back. After a restart
