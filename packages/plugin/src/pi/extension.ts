@@ -598,15 +598,16 @@ function registerLifecycleHandlers(
 
   async function replayedEntries(branch: ReturnType<LivePiBranch["read"]>, ctx: ExtensionContext) {
     const { entries, checkpointIndex: at } = branch;
+    const end = entries.length;
     const checkpoint = entries[at];
     if (checkpoint?.type !== "compaction" || !await options.hostReplaysKept?.(checkpoint, ctx)) return;
     const retained = new Set<string>();
     for (let i = 0; i < at; i++) retained.add(entries[i]!.id);
     // Only the final Pi view matters: a later edit can undo an earlier one.
     // A checkpoint's projection is a prefix of the current projection by entry.
-    if (entries.some((entry, i) => i > at && entry.type === "context_edit" && retained.has(entry.targetId))) {
+    if (entries.some((entry, i) => i > at && i < end && entry.type === "context_edit" && retained.has(entry.targetId))) {
       const saved = buildSessionProjection(entries.slice(0, at + 1)).entries;
-      const current = buildSessionProjection(entries as SessionEntry[]).entries;
+      const current = buildSessionProjection(entries.slice(0, end)).entries;
       if (saved.some((entry, i) => !isDeepStrictEqual(entry.messages, current[i]?.messages))) {
         throw new PiContextConflict("A retained message differs from its checkpoint. Native replay would send the old version. Branch before compaction or switch to a portable summary and reload.");
       }
@@ -801,6 +802,7 @@ function registerLifecycleHandlers(
       await session.lifecycle.previewContext();
       assertCurrentSession(slot, session);
       const branch = session.branch.read();
+      const leaf = branch.entries.at(-1)?.id ?? null;
       const cells = materializeFromBranch(session.latestContext, session.bindings, branch, event);
       const replayed = options.hostReplaysKept && getCompactionMode() === "host"
         ? await replayedEntries(branch, ctx) : undefined;
@@ -812,7 +814,7 @@ function registerLifecycleHandlers(
       // before_provider_request without a turn.
       // Pi entries are append-only. Pin the leaf before the assistant and tool
       // results arrive; only a new child needs the full path to that leaf.
-      slot.samplingLeaf = branch.entries.at(-1)?.id ?? null;
+      slot.samplingLeaf = leaf;
       await session.lifecycle.beginSampling();
       renderSpineTree(ctx, slot, session);
       if (replayed) {

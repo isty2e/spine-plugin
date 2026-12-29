@@ -38,7 +38,7 @@ function retainedStart(branch: readonly PiBranchEntry[], checkpoint: number): nu
   const { firstKeptEntryId } = branch[checkpoint] as CompactionEntry;
   let start = checkpoint;
   while (start > 0 && branch[start]!.id !== firstKeptEntryId) start--;
-  return start;
+  return branch[start]!.id === firstKeptEntryId ? start : checkpoint;
 }
 
 interface BranchView {
@@ -63,14 +63,17 @@ export class LivePiBranch {
   private constructor(
     private readonly manager: BranchReader,
     private readonly mode: PiCompactionOwnership,
-    private view: BranchView,
+    private view: ReturnType<typeof readBranch>["view"],
   ) {}
 
   static open(manager: BranchReader, mode: PiCompactionOwnership) {
     const { plan, view } = readBranch(manager, mode);
+    // Future appends must not extend the recovery plan returned to the caller.
+    view.sources = plan.sources.slice();
     return { plan, live: new LivePiBranch(manager, mode, view) };
   }
 
+  /** Borrow the current window. Later reads can append; pin lengths before awaiting. */
   read(): BranchView {
     const delta = this.appendedEntries();
     if (delta === null) {
@@ -81,11 +84,8 @@ export class LivePiBranch {
       const { sources } = planPiBranch(this.manager.getSessionId(), delta, this.mode);
       const offset = (this.view.sources.at(-1)?.boundary ?? -1) + 1;
       for (const source of sources) source.boundary += offset;
-      this.view = {
-        checkpointIndex: this.view.checkpointIndex,
-        entries: this.view.entries.concat(delta),
-        sources: this.view.sources.concat(sources),
-      };
+      for (const entry of delta) this.view.entries.push(entry);
+      for (const source of sources) this.view.sources.push(source);
     }
     return this.view;
   }
