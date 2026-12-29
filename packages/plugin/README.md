@@ -334,29 +334,29 @@ export default createPiExtension({
 });
 ```
 
-For Codex V2, use this fork's `packages/plugin/codex-v2.ts` before
-`@howaboua/pi-codex-provider`. It also sets `hostReplaysKept` to ask the
-provider whether it will replay its own window for the current request.
-Pi runs all `context` hooks first, then all `context_with_system` hooks.
-Load ordinary `context` filters **after** Spine. Load full-transcript
+For Codex V2, load this fork's `packages/plugin/codex-v2.ts` before
+`@howaboua/pi-codex-conversion` and `@howaboua/pi-codex-provider`. The
+wrapper asks the provider whether it will replay a saved window on this
+request. Pi runs all `context` hooks first, then all `context_with_system`
+hooks. Load ordinary `context` filters **after** Spine. Load full-transcript
 `context_with_system` filters **before** Spine. Both then see the folded
 conversation, including the retained messages.
 
 On a native replay route, Spine checks the result at its `context_with_system`
-hook. A filter can change the new conversation, but changing the checkpoint
-or its retained prefix stops the request. Spine then drops the retained
-copies so the provider can supply its snapshot once. Reserve later hooks for
-the provider: a later `context_with_system` filter would miss those copies
-and could invalidate replay by changing the checkpoint. No Pi filter sees
-inside an opaque checkpoint.
+hook. The first non-system messages must still be the checkpoint followed
+by the unchanged retained messages. A filter can change the conversation
+after that prefix. Spine drops the retained copies so the provider can
+supply its snapshot once. Reserve later hooks for conversion and the
+provider: a later filter would miss those copies and could invalidate
+replay by changing the checkpoint.
 
-A native checkpoint is a snapshot. If a saved context edit changes or
-deletes a retained Pi message **after** the checkpoint, native replay would
-still send the old version. With Spine enabled, the wrapper stops requests
-and further compaction on that route while the Pi messages differ. Undo
-the edit and reload, branch before the checkpoint, or, if a portable summary
-is available, switch to a route that uses it and reload. Edits to newer
-messages work on either route.
+A native checkpoint is opaque. A different compactor may have sent the
+original tool output even if Spine now shows only a memory. If a saved
+edit changes a retained Pi message, even inside a fold, the wrapper stops
+native replay and further native compaction rather than risk sending the
+old version. Undo the edit and reload, branch before the checkpoint, or,
+if a portable summary is available, switch to a route that uses it and
+reload. Edits to newer messages work on either route.
 
 A child started from the packaged extension file cannot receive the function; it
 uses `"host"`.
