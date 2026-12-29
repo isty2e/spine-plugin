@@ -250,10 +250,13 @@ restarts. The default Spine-owned compactor and Spawn children do not support
 switching.
 
 When you navigate the tree, Spine follows the branch's recorded tool list.
-If the list has no Spine tools (including on branches created without Spine),
-run `/spine on` to request them. Before the first recorded prompt, Pi's
-initial selection applies. A more recent `/spine on` takes precedence until
-Pi records the next tool list.
+If there's no list yet, Pi decides which tools stay active. A more recent
+`/spine on` takes precedence until Pi records the next tool list.
+
+If Spine is on but its tools are inactive, it still folds history and
+participates in compaction, but doesn't add instructions for the model.
+This can happen when you navigate to a branch created without Spine.
+Run `/spine on` to request its tools, or `/spine off` to stop folding.
 
 When you reopen a session, Pi selects the individual tools. If you quit
 immediately after `/spine on`, Pi may still have the previous tool list.

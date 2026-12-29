@@ -626,6 +626,11 @@ function registerLifecycleHandlers(
       initializeSession(pi, slot, ctx, runtimeFactory, getCompactionMode(), onSessionReady));
   }
 
+  async function finishRestore(ctx: ExtensionContext, session: ActivePiSession) {
+    await recoverChildren(pi, ctx, slot, session, getCompactionMode(), childInvocation);
+    if (session === slot.current) renderSpineTree(ctx, slot, session);
+  }
+
   async function restoreBranch(ctx: ExtensionContext, hook: "session_start" | "session_tree"): Promise<void> {
     if (slot.mode !== "sdk" && slot.mode !== "off") return;
     await guardHook(pi, slot, ctx, { hook, stage: "initialize_session" }, async () => {
@@ -646,7 +651,7 @@ function registerLifecycleHandlers(
           setSpineTools(saved.tools);
         } else if (hook === "session_tree" || hidden) {
           // A recorded Pi loadout is complete even when it includes no
-          // Spine tools. A branch without a loadout keeps Pi's defaults.
+          // Spine tools. Without a tool list, defer to Pi.
           const { tools, recorded } = piToolState(branch);
           if (recorded) {
             const selected = tools.map(tool => tool.name).filter(isSpineToolName);
@@ -664,8 +669,7 @@ function registerLifecycleHandlers(
       }
       const session = await rebuild(ctx);
       if (!session || session !== slot.current) return;
-      await recoverChildren(pi, ctx, slot, session, getCompactionMode(), childInvocation);
-      if (session === slot.current) renderSpineTree(ctx, slot, session);
+      await finishRestore(ctx, session);
     });
   }
 
@@ -698,8 +702,12 @@ function registerLifecycleHandlers(
       }
       if (action === "off") {
         if (slot.mode === "off") return status();
-        const pending = slot.current && unarrivedBirths(slot.current.latestContext.projection);
-        if (pending?.length) {
+        if (!slot.current) {
+          ctx.ui.notify("Spine couldn't check for pending children. Reload before switching it off.", "warning");
+          return;
+        }
+        const pending = unarrivedBirths(slot.current.latestContext.projection);
+        if (pending.length) {
           ctx.ui.notify("Waiting for spawned children " + formatBirths(pending) + " before switching Spine off.", "warning");
           return;
         }
@@ -739,7 +747,11 @@ function registerLifecycleHandlers(
         return;
       }
       slot.mode = "sdk";
-      if (slot.current) renderSpineTree(ctx, slot, slot.current);
+      const session = slot.current;
+      if (resuming && session) {
+        await guardHook(pi, slot, ctx, { hook: "spine on", stage: "recover_children" }, () => finishRestore(ctx, session));
+        if (slot.current !== session) return;
+      }
       status();
     },
   });

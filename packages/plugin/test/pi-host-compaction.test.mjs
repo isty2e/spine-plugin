@@ -445,6 +445,21 @@ test("switching Spine preserves unrelated tools even when Pi refreshes its allow
   assert.deepEqual(h.api.getActiveTools(), ["read", "spine_open"]);
 });
 
+test("a failed restore cannot record an off switch without checking pending children", async (t) => {
+  const h = createHarness("restore-failed");
+  createPiExtension({
+    compaction: "host",
+    onSessionReady() { throw new Error("runtime unavailable"); },
+  })(h.api);
+  t.after(() => h.emit("session_shutdown"));
+  await h.emit("session_start");
+  assert.equal(h.aborts, 1);
+  const before = h.branch.slice();
+  await h.spine("off");
+  assert.deepEqual(h.branch, before);
+  assert.equal(h.notifications.at(-1)[1], "warning");
+});
+
 test("an off branch reopens without a runtime and can adopt a host checkpoint even after a failed on", async () => {
   const h = createHarness();
   let available = true;
