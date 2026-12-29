@@ -248,19 +248,18 @@ nodes it opened, so `spine_close` and `spine_next` there are refused with a
 tool error that tells it to end with its final reply. The child knows its birth
 from its session (Pi: the header's `birth`; DSH: its session id).
 
-Each child's final result returns on its own as an arrival: a custom
-`spine.arrival` message sent with `deliverAs: "steer"`, which starts a turn
-when the agent is idle. The core admits it as an external input at the cursor
-where it arrives, so it stays in context where the model first saw it and is
-kept, with user messages and the agent's replies to the user, in the memory of
-the node that closes over it. A completed arrival carries the child's
+Each child's result returns as a custom `spine.arrival` message. A live result
+starts a turn when the parent is idle. The core admits it as an external input
+at the cursor where it arrives, so it stays in context where the model first
+saw it. Like user messages and the agent's replies to the user, it stays in the
+memory of the node that closes over it. A completed arrival carries the child's
 memory; an errored or aborted one carries only a diagnostic. `spine_close` and
 `spine_next` are refused while a birth inside the node has not arrived, a child
 has not ended while its own children are running, and compaction is cancelled
 until every birth has arrived. Stop (an aborted agent run) cancels running
 children; their aborted arrivals do not wake the agent. Without a UI (print and
-JSON modes, and every child) the settled agent waits for a running child, whose
-arrival starts the next turn.
+JSON modes, and every child) Pi Spine waits for live child runs at
+`agent_settled`, after Pi has processed continuations and queued work.
 
 A birth belongs to the session that bore it. A child, or a fork, continues a
 prefix that may hold births still unarrived; there they are inherited context
@@ -293,20 +292,51 @@ had ended arrives as it ended, one that had not arrives aborted. After a
 restart there is no independent birth prefix for `Retry`. The prompt offers
 `Continue` or `Abandon` for a readable session, only `Abandon` for a missing
 or unreadable one. Without a UI, failures are delivered directly. An arrival
-read back without running the child does not wake the parent. A child that
-runs again after `Continue` wakes it when it arrives, like any running child.
+read back without running the child does not wake the parent. When Pi starts
+a headless child process, it recovers that child's own saved results before
+the first request. A child that runs again after `Continue` delivers a live
+result.
 
-An arrival is held until it is in the session. After a Stop, Pi drops queued
-steering messages, so the held arrivals that never reached the session are
-handed over again without waking the agent; each arrival enters the session
-once. The core refuses a different result for a birth that has arrived.
+When Pi quits or switches sessions, Spine cancels the outgoing session's
+children and waits for its writers, including any from a previous branch
+or extension instance. Reload and tree navigation stay in the same session
+and VM, so only the recovering births wait.
 
-Known limitation: Pi 1.1 gives an extension no signal when `abort()` is called
-while the settled agent, without a UI, waits for a child, so that wait ends at
-the next arrival rather than at the abort. Print and JSON modes have no abort
-command; Ctrl+C in a terminal also reaches the children, which share the
-parent's process group. Only an SDK embedding that calls `abort()` with
-`hasUI` false meets this.
+Shutdown matches writers by the full parent session ID and session file,
+not the shortened directory name. For writes already in flight when
+upgrading via reload, older versions recorded only the path. In that case
+shutdown waits for the whole matching directory, which can include another
+parent with the same long ID prefix.
+
+A new process can rely on this handoff if Spine is loaded at shutdown,
+Pi lets shutdown finish and its executors settle on cancellation. In Pi 1.1
+a child that ignores cancellation can hold up shutdown indefinitely.
+In Pi 1.11 even a normal cancellation can force-kill a child after five
+seconds. The registry cannot coordinate processes that survive a crash or
+forced exit. If a descendant is still writing, immediate recovery can
+record an abort before its final reply reaches disk.
+
+While the parent is running, Pi Spine holds results instead of steering the
+agent. It proposes them as a batch after the sampling commit at `turn_end`.
+Only the session record confirms delivery. At `agent_before_settle` it sends
+any missing results, including late results and discarded drafts, with
+`triggerTurn: false`. Pi appends these messages even if another handler
+replaces the drafts. This prevents repeated requests with no child result.
+
+Spine separately requests a continuation for a live result not yet in a
+request. Pi lets a later handler return `continue: false`. In that case the
+next request sees the result, but Spine does not force a turn. A headless
+child that exits here has no final reply. At settlement Spine sends any
+results still missing from the session. Only a live result can start a turn,
+and none do after Stop, whether or not the caller cleared Pi's steering
+queue. The core refuses a different result for a birth that has arrived.
+
+Known limitation: in Pi 1.1 and 1.11, an SDK caller's `abort()` after
+`agent_settled` has begun does not signal the extension. A headless wait
+already in progress then lasts until the next result, which can still start
+a turn. Pi defers new prompts until the settled handlers return. Print and
+JSON modes have no abort command; Ctrl+C in a terminal also reaches the
+children, which share the parent's process group.
 
 Three points differ from the confirmed Spawn specification and await
 confirmation. Compaction with an unarrived birth is cancelled with a notice

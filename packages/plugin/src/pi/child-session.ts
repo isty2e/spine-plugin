@@ -62,6 +62,7 @@ interface ChildAttempt {
 }
 
 interface ChildWriter {
+  owner?: ChildSessionScope;
   done: AbortSignal;
   saved?: ChildAttempt;
 }
@@ -82,7 +83,7 @@ export async function withChildWriter<T>(
   const key = childSessionPath(scope, birth);
   if (writers.has(key)) throw new Error("Pi Spawn child session already has a writer");
   const done = new AbortController();
-  const writer: ChildWriter = { done: done.signal };
+  const writer: ChildWriter = { owner: scope, done: done.signal };
   writers.set(key, writer);
   try {
     const result = await write();
@@ -92,6 +93,16 @@ export async function withChildWriter<T>(
     writers.delete(key);
     done.abort();
   }
+}
+
+/** Drain the outgoing session's writers after cancellation, including those from a previous branch. */
+export async function waitForChildWriters(scope: ChildSessionScope): Promise<void> {
+  // The path serializes writes, but can abbreviate a long parent ID. Only
+  // writers started before upgrading via /reload lack the full owner.
+  const pending = [...writers].filter(([path, { owner }]) => owner === undefined
+    ? dirname(path) === childSessionDir(scope)
+    : owner.parentSessionId === scope.parentSessionId && owner.parentSessionFile === scope.parentSessionFile);
+  await Promise.all(pending.map(([, writer]) => once(writer.done, "abort")));
 }
 
 /** Index one parent's attempts once for all outstanding births. */
@@ -118,7 +129,7 @@ export async function childSessionAttempts(scope: ChildSessionScope): Promise<Ma
   return attempts;
 }
 
-/** Wait only in this birth's runner, never in the host's navigation or shutdown hook. */
+/** A recovering birth waits for its previous writer without holding up navigation or reload. */
 export async function latestChildSession(
   scope: ChildSessionScope,
   birth: ChildBirthRef,

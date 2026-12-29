@@ -83,6 +83,7 @@ function mockPi() {
         const existing = handlers.get(name) ?? [];
         existing.push(handler);
         handlers.set(name, existing);
+        return () => existing.splice(existing.indexOf(handler), 1);
       },
       appendEntry(customType, data) {
         entries.push({ customType, data });
@@ -982,8 +983,8 @@ test("Spawn returns at once; children start after the commit and each arrives on
     ["1.1.2", "completed", "beta memory"],
   ]);
   assert.deepEqual(pi.sent.map(([, options]) => options), [
-    { deliverAs: "steer", triggerTurn: true },
-    { deliverAs: "steer", triggerTurn: true },
+    { triggerTurn: true },
+    { triggerTurn: true },
   ]);
 
   // Close waits for every birth in its scope.
@@ -1182,7 +1183,7 @@ test("reload hands off pending children without blocking shutdown or reading unf
   release({ stdout: "", stderr: "", code: 0, killed: false });
   await until(() => restarted.sent.length === 2);
   const byProducer = Object.fromEntries(restarted.sent.map(([message, options]) => [message.details.arrival.producer.join("."), [message.details.arrival, options]]));
-  assert.deepEqual(byProducer["1.1"], [{ producer: [1, 1], outcome: "completed", memory: "alpha memory" }, { deliverAs: "steer", triggerTurn: false }]);
+  assert.deepEqual(byProducer["1.1"], [{ producer: [1, 1], outcome: "completed", memory: "alpha memory" }, { triggerTurn: false }]);
   assert.equal(byProducer["1.2"][0].outcome, "aborted");
   assert.match(byProducer["1.2"][0].diagnostic, /restarted before this child returned/);
   assert.equal(pi.sent.length, 0);
@@ -1238,7 +1239,7 @@ test("restart asks about failed children and wakes the parent only for a child t
   await until(() => restarted.sent.length === 3);
   const byProducer = Object.fromEntries(restarted.sent.map(([message, options]) => [message.details.arrival.producer.join("."), [message.details.arrival, options]]));
   // Read back from its record: no run, no wake.
-  assert.deepEqual(byProducer["1.1"], [{ producer: [1, 1], outcome: "completed", memory: "alpha memory" }, { deliverAs: "steer", triggerTurn: false }]);
+  assert.deepEqual(byProducer["1.1"], [{ producer: [1, 1], outcome: "completed", memory: "alpha memory" }, { triggerTurn: false }]);
   // No birth prefix for Retry, and the unreadable record cannot be continued.
   assert.deepEqual(asked.map(choices => [...choices].sort()).sort(), [["Abandon"], ["Abandon", "Continue"]]);
   assert.equal(byProducer["1.3"][0].outcome, "errored");
@@ -1247,7 +1248,7 @@ test("restart asks about failed children and wakes the parent only for a child t
   assert.equal(reran, 1);
   assert.equal(byProducer["1.2"][0].outcome, "completed");
   assert.equal(byProducer["1.2"][0].memory, "beta memory");
-  assert.deepEqual(byProducer["1.2"][1], { deliverAs: "steer", triggerTurn: true });
+  assert.deepEqual(byProducer["1.2"][1], { triggerTurn: true });
 });
 
 test("Stop cancels running children; their aborted arrivals do not wake the agent", async () => {
@@ -1269,7 +1270,7 @@ test("Stop cancels running children; their aborted arrivals do not wake the agen
   await until(() => pi.sent.length === 2);
   for (const [message, options] of pi.sent) {
     assert.equal(message.details.arrival.outcome, "aborted");
-    assert.deepEqual(options, { deliverAs: "steer", triggerTurn: false });
+    assert.deepEqual(options, { triggerTurn: false });
   }
 });
 
@@ -1370,56 +1371,189 @@ test("a child's end comes from its session; Pi's exit status only adds a diagnos
   ]);
 });
 
-test("after a Stop only the arrivals Pi dropped are handed over again", async () => {
+async function runningChildren(hasUI, { child = false } = {}) {
   const pi = mockPi();
+  pi.setChildFlag(child);
   const branch = recordBranch(pi);
-  const ctx = extensionContext("pi-redeliver", { sessionFile: join(await mkdtemp(join(tmpdir(), "pi-spine-redeliver-")), "parent.jsonl"), branch });
-  pi.api.exec = async (_command, args) => childReply(args, args.at(-1).includes("You are: alpha") ? "alpha memory" : "beta memory");
+  const ctx = extensionContext("pi-stop-boundary", { sessionFile: join(await mkdtemp(join(tmpdir(), "pi-spine-stop-")), "parent.jsonl"), branch });
+  const gates = [];
+  ctx.context.hasUI = hasUI;
+  ctx.context.isIdle = () => false;
+  pi.api.exec = (_command, args, { signal }) => new Promise(resolve => gates.push({ resolve, args, signal }));
   createPiExtension()(pi.api);
   await pi.emit("session_start", { type: "session_start", reason: "new" }, ctx.context);
+  await pi.emit("agent_start", { type: "agent_start" }, ctx.context);
   await pi.emit("message_end", { type: "message_end", message: user("request") }, ctx.context);
-  await sample(pi, ctx, [{ id: "spawn-1", name: "spine_spawn", input: { tasks: SPAWN_TASKS } }]);
-  await until(() => pi.sent.length === 2);
-  // The first reached the source before the Stop, which cleared the second
-  // from Pi's steering queue; no context was built in between.
-  await pi.emit("message_end", { type: "message_end", message: pi.sent[0][0] }, ctx.context);
+  await sample(pi, ctx, [{ id: "spawn", name: "spine_spawn", input: { tasks: SPAWN_TASKS } }]);
+  await until(() => gates.length === 2);
+  const beforeSettle = () => pi.emit("agent_before_settle", { type: "agent_before_settle", entries: [] }, ctx.context);
+  const commitDrafts = entries => {
+    for (const entry of entries) {
+      branch.push({ ...entry, id: `e${recordedEntries++}`, parentId: branch.at(-1).id });
+    }
+  };
+  return { pi, ctx, gates, beforeSettle, commitDrafts };
+}
+
+for (const { name, reason, child = false, hasUI = false, navigate = false } of [
+  { name: "a quitting Spawn child", reason: "quit", child: true },
+  { name: "a quitting parent", reason: "quit" },
+  { name: "a quitting child after tree navigation", reason: "quit", child: true, navigate: true },
+  { name: "a parent switching sessions in the UI", reason: "resume", hasUI: true },
+]) {
+  test(`${name} waits for cancelled writers`, async () => {
+    const { pi, ctx, gates } = await runningChildren(hasUI, { child });
+    if (navigate) await pi.emit("session_tree", { type: "session_tree" }, ctx.context);
+    let exited = false;
+    const closing = pi.emit("session_shutdown", { type: "session_shutdown", reason }, ctx.context)
+      .then(() => { exited = true; });
+    await until(() => gates.every(gate => gate.signal.aborted));
+    gates[0].resolve(await childReply(gates[0].args, "saved"));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(exited, false);
+    gates[1].resolve(await childReply(gates[1].args, "last"));
+    await closing;
+    assert.deepEqual(pi.sent, []);
+  });
+}
+
+test("an inactive extension drains writers left by the previous SDK instance without aborting its host", async () => {
+  const { pi, ctx, gates } = await runningChildren(true);
+  await pi.emit("session_shutdown", { type: "session_shutdown", reason: "reload" }, ctx.context);
+  const reloaded = mockPi();
+  reloaded.api.events.on("spinetree:mode", query => { query.mode = "st"; });
+  createPiExtension()(reloaded.api);
+  await reloaded.emit("session_start", { type: "session_start", reason: "reload" }, ctx.context);
+
+  const aborts = ctx.aborts;
+  let exited = false;
+  const closing = reloaded.emit("session_shutdown", { type: "session_shutdown", reason: "quit" }, ctx.context)
+    .then(() => { exited = true; });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(exited, false);
+  for (const gate of gates) gate.resolve(await childReply(gate.args, "saved"));
+  await closing;
+  assert.equal(ctx.aborts, aborts);
+  assert.deepEqual(reloaded.sent, []);
+});
+
+test("a continued child recovers its own results before its first request, without starting another turn", async () => {
+  const { pi, ctx, gates } = await runningChildren(false);
+  await pi.emit("session_shutdown", { type: "session_shutdown", reason: "reload" }, ctx.context);
+  const child = mockPi();
+  child.setChildFlag(true);
+  createPiExtension()(child.api);
+  ctx.context.isIdle = () => true;
+  const atStartup = child.emit("session_start", { type: "session_start", reason: "startup" }, ctx.context)
+    .then(() => child.sent.slice());
+
+  // One writer finishes while the other is still saving its reply.
+  gates[0].resolve(await childReply(gates[0].args, "early"));
+  await until(() => child.sent.length === 1);
+  gates[1].resolve(await childReply(gates[1].args, "late"));
+  assert.deepEqual((await atStartup).map(([m, options]) => [m.details.arrival.memory, options.triggerTurn]),
+    [["early", false], ["late", false]]);
+  await child.emit("session_shutdown", { type: "session_shutdown", reason: "quit" }, ctx.context);
+});
+
+test("replacing drafts and cancelling continuation leaves both results for the next request", async () => {
+  const { pi, ctx, gates, beforeSettle, commitDrafts } = await runningChildren(false);
+  await requestContext(pi, ctx.context);
+  for (const gate of gates) gate.resolve(await childReply(gate.args, "finished"));
+  await new Promise(resolve => setImmediate(resolve));
+  const reply = assistant([{ type: "text", text: "waiting" }]);
+  await pi.emit("message_end", { type: "message_end", message: reply }, ctx.context);
+  const drafts = await pi.emit("turn_end", { type: "turn_end", message: reply, entries: [] }, ctx.context);
+  assert.equal(drafts.entries.length, 2);
+  // A later handler replaced the turn_end drafts with its own message.
+  commitDrafts([{ type: "custom_message", customType: "other", content: "replacement", display: false }]);
+  assert.deepEqual(await beforeSettle(), { continue: true });
+  assert.deepEqual(pi.sent.map(([, options]) => options.triggerTurn), [false, false]);
+  // Pi commits pending messages even if a later handler returns continue: false.
+  commitDrafts(pi.sent.map(([message]) => ({ type: "custom_message", ...message })));
+  ctx.context.isIdle = () => true;
+  await pi.emit("agent_settled", { type: "agent_settled", aborted: false }, ctx.context);
+  assert.equal(pi.sent.length, 2);
+  const next = await requestContext(pi, ctx.context);
+  assert.equal(contents(next.messages).filter(text => text.includes("<spine_arrival ")).length, 2);
+  await pi.emit("session_shutdown", { type: "session_shutdown", reason: "quit" }, ctx.context);
+});
+
+test("a headless run waits only after Pi has processed all other continuations", async () => {
+  const { pi, ctx, gates, beforeSettle } = await runningChildren(false);
+  // A later boundary handler can still request work. No child has finished.
+  let phase = "before_settle";
+  const waiting = beforeSettle().then(async result => {
+    assert.equal(result, undefined);
+    phase = "settling";
+    ctx.context.isIdle = () => true;
+    await pi.emit("agent_settled", { type: "agent_settled", aborted: false }, ctx.context);
+    phase = "settled";
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(phase, "settling");
+  gates[0].resolve(await childReply(gates[0].args, "first"));
+  await waiting;
+  assert.equal(pi.sent.length, 1);
+  assert.equal(pi.sent[0][1].triggerTurn, true);
+  const closing = pi.emit("session_shutdown", { type: "session_shutdown", reason: "quit" }, ctx.context);
+  await until(() => gates[1].signal.aborted);
+  gates[1].resolve({ stdout: "", stderr: "stopped", code: 143, killed: true });
+  await closing;
+  assert.equal(pi.sent.length, 1);
+});
+
+test("Stop saves only missing boundary results without waking the agent or steering the next run", async () => {
+  const { pi, ctx, gates, beforeSettle, commitDrafts } = await runningChildren(false);
+  gates[0].resolve(await childReply(gates[0].args, "first"));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(await beforeSettle(), { continue: true });
+  assert.equal(pi.sent.length, 1);
+  commitDrafts([{ type: "custom_message", ...pi.sent[0][0] }]);
+  await requestContext(pi, ctx.context);
+
+  gates[1].resolve(await childReply(gates[1].args, "second"));
+  await new Promise(resolve => setImmediate(resolve));
+  const reply = assistant([{ type: "text", text: "waiting" }]);
+  await pi.emit("message_end", { type: "message_end", message: reply }, ctx.context);
+  const dropped = await pi.emit("turn_end", { type: "turn_end", message: reply, entries: [] }, ctx.context);
+  assert.equal(dropped.entries.length, 1);
+  // Stop bypasses agent_before_settle and the second draft never reached the branch.
+  ctx.context.isIdle = () => true;
   await pi.emit("agent_settled", { type: "agent_settled", aborted: true }, ctx.context);
-  assert.equal(pi.sent.length, 3);
-  assert.deepEqual(pi.sent[2][0].details.arrival, pi.sent[1][0].details.arrival);
-  assert.deepEqual(pi.sent[2][1], { deliverAs: "steer", triggerTurn: false });
-  await pi.emit("message_end", { type: "message_end", message: pi.sent[2][0] }, ctx.context);
-  await sample(pi, ctx, [{ id: "open-1", name: "spine_open", input: { goal: "use results" } }]);
-  assert.equal(ctx.aborts, 0);
+  assert.equal(pi.sent.length, 2);
+  assert.deepEqual(pi.sent[1][0].details.arrival, dropped.entries[0].details.arrival);
+  assert.equal(pi.sent[1][1].triggerTurn, false);
+  await pi.emit("message_end", { type: "message_end", message: pi.sent[1][0] }, ctx.context);
   const after = contents((await requestContext(pi, ctx.context)).messages);
   for (const id of ["1\\.1", "1\\.2"]) {
     const arrival = new RegExp(`<spine_arrival node_id="${id}" outcome="completed">`);
-    assert.equal(after.filter((text) => arrival.test(text)).length, 1);
+    assert.equal(after.filter(text => arrival.test(text)).length, 1);
   }
-  // Once admitted, nothing is held any more.
-  await pi.emit("agent_settled", { type: "agent_settled", aborted: true }, ctx.context);
-  assert.equal(pi.sent.length, 3);
+  assert.equal(ctx.aborts, 0);
+  await pi.emit("session_shutdown", { type: "session_shutdown", reason: "quit" }, ctx.context);
 });
 
-test("without a UI the settled agent waits for a running child, whose arrival starts the next turn", async () => {
-  const pi = mockPi();
-  const branch = recordBranch(pi);
-  const ctx = extensionContext("pi-print", { sessionFile: join(await mkdtemp(join(tmpdir(), "pi-spine-print-")), "parent.jsonl"), branch });
-  ctx.context.hasUI = false;
-  const gates = [];
-  pi.api.exec = (_command, args) => new Promise((resolve) => gates.push({ resolve, args }));
-  createPiExtension()(pi.api);
-  await pi.emit("session_start", { type: "session_start", reason: "new" }, ctx.context);
-  await pi.emit("message_end", { type: "message_end", message: user("request") }, ctx.context);
-  await sample(pi, ctx, [{ id: "spawn-1", name: "spine_spawn", input: { tasks: SPAWN_TASKS } }]);
-  await until(() => gates.length === 2);
-  let settled = false;
-  const waiting = pi.emit("agent_settled", { type: "agent_settled", aborted: false }, ctx.context).then(() => { settled = true; });
-  await new Promise((resolve) => setTimeout(resolve, 20));
-  assert.equal(settled, false);
-  gates[0].resolve(await childReply(gates[0].args, "first memory"));
-  await waiting;
-  assert.equal(pi.sent.length, 1);
-  assert.deepEqual(pi.sent[0][1], { deliverAs: "steer", triggerTurn: true });
+test("turn_end appends results beside other drafts, and only an unsampled result requests a continuation", async () => {
+  const { pi, ctx, gates, beforeSettle, commitDrafts } = await runningChildren(true);
+  await requestContext(pi, ctx.context);
+  for (const gate of gates) gate.resolve(await childReply(gate.args, "finished"));
+  await new Promise(resolve => setImmediate(resolve));
+  const reply = assistant([{ type: "text", text: "waiting" }]);
+  await pi.emit("message_end", { type: "message_end", message: reply }, ctx.context);
+  const other = { type: "custom", customType: "other", data: {} };
+  const result = await pi.emit("turn_end", { type: "turn_end", message: reply, entries: [other] }, ctx.context);
+  assert.deepEqual(pi.sent, []);
+  assert.deepEqual(result.entries[0], other);
+  assert.equal(result.entries.length, 3);
+  assert.ok(!result.continue);
+  commitDrafts(result.entries);
+  assert.deepEqual(await beforeSettle(), { continue: true });
+  const next = await sample(pi, ctx, [], "done");
+  assert.equal(contents(next.context).filter(text => text.includes("<spine_arrival ")).length, 2);
+  assert.equal(await beforeSettle(), undefined);
+  assert.equal(ctx.aborts, 0);
+  await pi.emit("session_shutdown", { type: "session_shutdown", reason: "quit" }, ctx.context);
 });
 
 test("a child that cannot start arrives as errored without faulting the parent; compaction waits for it", async () => {

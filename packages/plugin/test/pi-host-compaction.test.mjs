@@ -142,7 +142,8 @@ function createHarness(sessionId = "host-compact-session") {
     },
   };
 
-  async function emit(name, event = {}) {
+  async function emit(name, fields = {}) {
+    const event = { ...fields, type: name };
     let result;
     for (const fn of handlers.get(name) ?? []) {
       const r = await fn(event, ctx);

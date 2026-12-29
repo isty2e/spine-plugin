@@ -14,6 +14,7 @@ import {
   latestChildSession,
   readChildSessionIdentity,
   readChildState,
+  waitForChildWriters,
   withChildWriter,
   writeChildPrefixSession,
 } from "../dist/pi/child-session.js";
@@ -75,6 +76,19 @@ test("a child's latest session is its newest attempt", async () => {
   // A sibling whose id extends this one, or the same id born on another branch, is a different child.
   assert.equal(await latestChildSession(scope, { origin: "e7", producer: [0] }), null);
   assert.equal(await latestChildSession(scope, { origin: "e8", producer: [0, 1] }), null);
+});
+
+test("shutdown does not wait for another parent with the same long session ID prefix", async () => {
+  const prefix = "p".repeat(64);
+  const gate = Promise.withResolvers();
+  const birth = { origin: "entry", producer: [1, 1] };
+  const writing = withChildWriter({ parentSessionId: prefix + "A" }, birth, 0, () => gate.promise);
+  let exited = false;
+  const closing = waitForChildWriters({ parentSessionId: prefix + "B" }).then(() => { exited = true; });
+  await new Promise(resolve => setImmediate(resolve));
+  gate.resolve();
+  assert.equal(exited, true);
+  await Promise.all([closing, writing]);
 });
 
 test("a reload sees a retry prefix completed after the directory scan", async () => {
