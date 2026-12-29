@@ -144,6 +144,27 @@ test("memory scrolling stops at the top and reverses across section boundaries",
   assert.deepEqual(move("pageUp"), belowTop);
 });
 
+test("memory scrolling applies each key in order even when Pi batches redraws", () => {
+  const run = (keys, batched) => {
+    const { browser } = fixture("1");
+    const draw = () => browser.render(60, 20);
+    draw();
+    for (const key of ["confirm", ...keys]) {
+      browser.handleInput(key === "collapse" ? "tui.editor.cursorLeft" : "tui.select." + key);
+      if (!batched) draw();
+    }
+    return draw();
+  };
+  for (const keys of [
+    ["up", "down"],
+    ["pageDown"],
+    ["pageDown", "cancel", "collapse", "confirm"],
+    ["pageDown", "pageDown", "pageDown", "pageDown", "pageDown", "up"],
+  ]) {
+    assert.deepEqual(run(keys, true), run(keys, false), keys.join(", "));
+  }
+});
+
 function extensionHarness(offers) {
   const commands = new Map();
   const notices = [];
