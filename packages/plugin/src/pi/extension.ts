@@ -1947,7 +1947,7 @@ async function compactionView(
     part: pos < boundaryStart ? "checkpoint" : pos < historyEnd ? "history" : pos < firstKeptIndex ? "turnPrefix" : "kept",
     ...item,
   }));
-  return { event, messages, branchEntries: foldedBranch(branch, projectedEntries, placed) };
+  return { event, messages, branchEntries: foldedBranch(branch, projectedEntries, placed, event.preparation.firstKeptEntryId) };
 }
 
 // A fold's position decides which side of a cut it belongs to. Its covered
@@ -1990,6 +1990,7 @@ function foldedBranch(
   branch: readonly SessionEntry[],
   projected: readonly ProjectedSessionEntry[],
   placed: readonly PlacedMessage[],
+  firstKeptEntryId: string,
 ): SessionEntry[] {
   const head = projected[0]?.sourceEntry;
   const checkpoint = head?.type === "compaction" ? head : undefined;
@@ -2012,30 +2013,32 @@ function foldedBranch(
   }
   const folded: SessionEntry[] = [];
   const push = (entry: SessionEntry) => folded.push({ ...entry, parentId: folded.at(-1)?.id ?? null });
-  let keptStart: number | undefined;
   for (const entry of branch) {
-    if (entry.id === checkpoint?.firstKeptEntryId) keptStart = folded.length;
-    if (entry === checkpoint && keptStart !== undefined) {
-      // The first raw entry may itself have been folded away in this copy.
-      push({ ...checkpoint, firstKeptEntryId: folded[keptStart]?.id ?? checkpoint.id });
-      continue;
-    }
-    const group = groups.get(entry.id);
+    // The copied messages already incorporate edits, before Spine added
+    // anchors and removed reasoning tied to the old prefix.
+    const appliedEdit = entry.type === "context_edit" && groups.has(entry.targetId);
+    const group = appliedEdit ? [] : groups.get(entry.id);
     if (!group) {
-      // The copied messages already incorporate these edits, before Spine
-      // added anchors and removed reasoning tied to the old prefix.
-      if (entry.type !== "context_edit" || !groups.has(entry.targetId)) push(entry);
+      push(entry);
       continue;
     }
-    for (const item of group) {
+    // Both cuts address positions in this copy, not necessarily messages.
+    // A fold can leave no message, or put memory before a surviving spine_next.
+    const cut = entry.id === firstKeptEntryId || entry.id === checkpoint?.firstKeptEntryId;
+    if (cut && group.length === 0) {
+      push({ type: "custom", customType: "spine.folded_cut", id: entry.id, timestamp: entry.timestamp, parentId: null });
+    }
+    for (const [index, item] of group.entries()) {
+      const useOriginal = cut ? index === 0 : "entryId" in item;
+      const id = useOriginal ? entry.id : `spine-fold-${folded.length}`;
       if ("entryId" in item) {
-        if (entry.type === "message") push({ ...entry, message: item.message } as SessionEntry);
+        if (entry.type === "message") push({ ...entry, id, message: item.message } as SessionEntry);
         else if (entry.type === "custom_message" && item.message.role === "custom") {
-          push({ ...entry, content: item.message.content } as SessionEntry);
-        } else push(entry);
+          push({ ...entry, id, content: item.message.content } as SessionEntry);
+        } else push({ ...entry, id });
       } else {
         const { customType, content, display, details } = item.message as Extract<PiAgentMessage, { role: "custom" }>;
-        push({ type: "custom_message", id: `spine-fold-${folded.length}`, parentId: null, timestamp: entry.timestamp, customType, content, display, details } as SessionEntry);
+        push({ type: "custom_message", id, parentId: null, timestamp: entry.timestamp, customType, content, display, details } as SessionEntry);
       }
     }
   }

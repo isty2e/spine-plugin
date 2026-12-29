@@ -292,7 +292,10 @@ folded, and:
   it came from, or the `coveredEntryIds` Spine wrote it in place of, and the
   `part` it falls in: `checkpoint`, `history`, `turnPrefix` or `kept`.
 - `branchEntries`: `event.branchEntries` folded the same way, for a compactor that
-  reads entries. Take a cut from an `entryId` in `messages`, not from here.
+  reads entries. Pi's proposed cut and the previous checkpoint's cut still
+  identify the start of each retained range, even if a fold leaves no message
+  there. To choose a different cut, use an `entryId` in `messages`, not an
+  ID from this copy.
 
 It returns Pi's own `{ compaction }` or `{ cancel: true }`, or nothing to leave
 the work to Pi or an extension loaded after Spine. If it throws, the error is
