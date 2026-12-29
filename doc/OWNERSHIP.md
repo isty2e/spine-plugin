@@ -18,13 +18,16 @@ the Spine scope tree. Neither adapter may infer Spine facts from rendered text,
 tool prose, UI state, or native tool grouping.
 
 Pi owns native `AgentMessage` transport outside the semantic core and binds it
-to core-assigned `SourceCellId` values. The extension is the final context
-publisher and intercepts native compaction. It persists a Spine compact barrier
+to core-assigned `SourceCellId` values. Spine publishes the folded view; later
+Pi hooks can filter a request without changing the published plan. In the
+default mode Spine intercepts native compaction. It persists a compact barrier
 and replacement messages, publishes the replacement context, and accepts the
 following Pi compaction entry only as an acknowledgement of that barrier.
 Recovery additionally requires that adjacent native entry to carry Pi's
-`fromHook: true` ownership marker. The before-hook abort signal faults the live
-session if Pi aborts after the Spine transaction has already completed.
+`fromHook: true` ownership marker. Either an abort signal or a Pi failure
+event faults the live session if Spine committed but Pi has not acknowledged
+the compact. With [host-managed compaction](../packages/plugin/README.md#host-managed-compaction),
+Pi stores the checkpoint first and Spine follows the cut Pi actually saved.
 
 Two recovery capabilities are intentionally not simulated:
 

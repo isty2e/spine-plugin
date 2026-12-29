@@ -179,12 +179,19 @@ the canonical byte/count policy; it only shapes a child's result into an arrival
 the core accepts (an oversized memory becomes an errored arrival). Pi's own child process stdout/stderr capture remains
 owned by Pi and is outside this plugin boundary.
 
-In SDK mode the Pi deployment profile must load Spine as the final and exclusive
-context reducer and the exclusive compaction owner. A co-loaded SpineTree L1
+In SDK mode Spine alone builds the folded conversation from the Pi branch.
+Load request-only filters after Spine. If the incoming messages already
+differ from Pi's projection, Spine aborts instead of undoing the change.
+See the [package guide](../packages/plugin/README.md#host-managed-compaction)
+for host-owned checkpoints and the limits of provider replay.
+
+A co-loaded SpineTree L1
 artifact may select st mode at session startup instead; SDK tools are then hidden
 and all SDK context/compaction/navigation hooks are inactive. Discovery and the
 fixed per-session mode contract are described in the
-[package guide](../packages/plugin/README.md#spinetree--sdk-session-modes). The extension intercepts
+[package guide](../packages/plugin/README.md#spinetree--sdk-session-modes).
+
+In the default compaction mode Spine owns compaction exclusively. It intercepts
 `session_before_compact`, asks Pi's model registry for the summary, persists a
 typed compact barrier and replacement messages, then publishes the new
 projection before allowing Pi to append its acknowledgement entry. A native
@@ -200,7 +207,7 @@ Offline real-Pi checks cover a pending context request; they do not establish
 safety for every external asynchronous interleaving.
 
 The current Pi entry and `pi-compact-fallback` 0.2.1 share the
-`pi:compaction-owner:v1` check. SDK mode checks ownership at `session_start`,
+`pi:compaction-owner:v1` check. The default SDK profile checks ownership at `session_start`,
 after the mode responder is available. A competing owner produces a clear
 `Pi compaction plugin conflict` error; experiment launchers must treat that as
 an invalid configuration. St mode makes no SDK ownership claim. Subscriptions
