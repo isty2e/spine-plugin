@@ -164,9 +164,8 @@ function createHarness(sessionId = "host-compact-session") {
     for (const fn of handlers.get("context") ?? []) {
       const event = { type: "context", messages: messages.slice() };
       const r = await fn(event, ctx);
-      if (r?.messages) {
-        messages = structuredClone(r.messages);
-      }
+      // Pi clones the hook input once, not each handler's return value.
+      messages = r?.messages ?? messages;
     }
     for (const fn of handlers.get("context_with_system") ?? []) {
       const result = await fn({ type: "context_with_system", messages }, ctx);
@@ -1882,15 +1881,15 @@ for (const phase of ["context", "context_with_system"]) {
   test(`a ${phase} filter cannot silently edit a fixed provider snapshot`, async (t) => {
     const h = createHarness();
     const edit = ({ messages }) => {
-      const prior = messages.find(m => m.role === "user" && m.content.includes("original"));
-      if (prior) prior.content = "revised";
+      const prior = messages.find(m => m.role === "user" && Array.isArray(m.content));
+      if (prior) prior.content[0].text = "revised";
     };
     if (phase === "context_with_system") h.api.on(phase, edit);
     createPiExtension({ compaction: "host", hostReplaysKept: () => true })(h.api);
     if (phase === "context") h.api.on(phase, edit);
     t.after(() => h.emit("session_shutdown"));
     await h.emit("session_start");
-    const kept = await h.recordMessageEnd(user("original"));
+    const kept = await h.recordMessageEnd(user([{ type: "text", text: "original" }]));
     const compactionEntry = h.appendCompaction({ summary: "summary", firstKeptEntryId: kept.id, tokensBefore: 100 });
     await h.emit("session_compact", { compactionEntry });
     await h.recordMessageEnd(user("next"));
