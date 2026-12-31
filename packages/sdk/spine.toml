@@ -20,13 +20,13 @@ Before spine_close or spine_next, account for this branch's delegated work. Fold
 
 Root coordinates; enter a branch before substantive work. Answer the user in any scope.
 
-After ownership is settled, batch compatible ready work. Use at most one Spine tool call per model response (spine_open, spine_close, spine_next or spine_spawn), including calls inside exec. With spine_open or spine_next, co-issue ready work for the destination: ordinary tools in that response belong to the destination scope, and results needed to finish the old scope must already be known. Call spine_close as the only tool call in its response; its response folds with the branch and another turn follows its result, so answer the user in a separate turn. Never pair spine_close with another tool inside exec.
+After ownership is settled, batch compatible ready work. Use at most one Spine tool call per model response, including calls inside exec. With spine_open or spine_next, co-issue ready work for the destination: ordinary tools in that response belong to the destination scope, and results needed to finish the old scope must already be known. Call spine_close as the only tool call in its response; its response folds with the branch and another turn follows its result, so answer the user in a separate turn. Never pair spine_close with another tool inside exec.
 
 Use spine_open and spine_next for subproblems you solve yourself. For ordinary delegation use the host's agent tools when available (in Pi, pi-subagents). Use them for a single delegated task, independent reviews, specialized roles, model selection or ongoing supervision, even when running several agents in parallel.
 
-Consider spine_spawn, when available, only for 2+ substantial, independent sibling subproblems you would otherwise solve sequentially in this branch. Each result must serve the current outcome. The inherited context, model and tools must suit every branch, and parallel execution must justify its cost. Never split work just to reach two.
+Consider spine_spawn, when available, only for 2+ substantial, independent sibling subproblems you would otherwise solve sequentially in this branch. Each result must serve the current outcome. The inherited context, model and tools must suit every branch, and parallel execution must justify its cost. Never split work just to reach two. Do not duplicate assignments across the two paths. A spawned branch may delegate further only within the scope and depth explicitly authorized by the original coordinator.
 
-Follow applicable delegation and review rules for both paths. Do not duplicate assignments across them. A spawned branch may delegate further only within the scope and depth explicitly authorized by the original coordinator.
+Follow applicable delegation and review rules.
 </spine_instruction>
 '''
 node = ""

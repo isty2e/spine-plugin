@@ -1,4 +1,4 @@
-import type { ExtensionAPI, ExtensionContext, SessionBoundaryDraft } from "@earendil-works/pi-coding-agent";
+import type { ExtensionContext, SessionBoundaryDraft } from "@earendil-works/pi-coding-agent";
 import type { SpawnArrival, SpineProjection } from "@spinejit/spine-sdk";
 import { SpawnChildren, type FinishSamplingResult, type SpawnBirth } from "@spinejit/spine-sdk/host";
 
@@ -6,9 +6,8 @@ import { lowerBound, type LivePiBranch } from "../branch.js";
 import { childPrefix, childSessionAttempts, type ChildPrefix, type ChildSessionScope } from "../child-session.js";
 import { committedSpawn } from "./history.js";
 import { arrivalMessage } from "../messages.js";
-import type { PiCompactionOwnership } from "../protocol.js";
 import { ChildRecovery, type AssignedBirth, type Start } from "./execution.js";
-import type { ChildLauncher } from "./launch.js";
+import type { ChildHost } from "./launch.js";
 
 export function childScope(ctx: ExtensionContext): ChildSessionScope {
   const parentSessionFile = ctx.sessionManager.getSessionFile();
@@ -40,13 +39,9 @@ function assignments(branch: LivePiBranch, projection: SpineProjection, births: 
   });
 }
 
-interface Parent {
-  pi: ExtensionAPI;
-  ctx: ExtensionContext;
+interface Parent extends ChildHost {
   branch: LivePiBranch;
   projection: () => SpineProjection;
-  compactionMode: PiCompactionOwnership;
-  childInvocation: ChildLauncher;
   active: () => boolean;
   fault: (ctx: ExtensionContext, cause: unknown) => void;
 }
@@ -66,7 +61,7 @@ export class PiSpawn {
   launch(ctx: ExtensionContext, commit: Extract<FinishSamplingResult, { type: "committed" }>, leaf: string | null): void {
     const { projection } = commit;
     const births = this.#track(projection);
-    if (!births.length || !committedSpawn(commit.record)) return;
+    if (!births.length || this.parent.childInvocation === null || !committedSpawn(commit.record)) return;
     let prefix: ChildPrefix | undefined;
     this.#start(ctx, assignments(this.parent.branch, projection, births), {
       type: "new",

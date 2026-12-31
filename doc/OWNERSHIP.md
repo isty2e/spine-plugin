@@ -18,16 +18,23 @@ the Spine scope tree. Neither adapter may infer Spine facts from rendered text,
 tool prose, UI state, or native tool grouping.
 
 Pi owns native `AgentMessage` transport outside the semantic core and binds it
-to core-assigned `SourceCellId` values. Spine publishes the folded view; later
-Pi hooks can filter a request without changing the published plan. In the
-default mode Spine intercepts native compaction. It persists a compact barrier
+to core-assigned `SourceCellId` values. Spine folds the messages each request
+carries, including edits by earlier Pi `context` handlers. Later handlers can
+filter the folded history for a single request.
+
+By default Spine intercepts native compaction. It persists a Spine compact barrier
 and replacement messages, publishes the replacement context, and accepts the
 following Pi compaction entry only as an acknowledgement of that barrier.
 Recovery additionally requires that adjacent native entry to carry Pi's
-`fromHook: true` ownership marker. Either an abort signal or a Pi failure
-event faults the live session if Spine committed but Pi has not acknowledged
-the compact. With [host-managed compaction](../packages/plugin/README.md#host-managed-compaction),
-Pi stores the checkpoint first and Spine follows the cut Pi actually saved.
+`fromHook: true` ownership marker. An abort signal from the before hook faults
+the live session between Spine's commit and Pi's acknowledgement.
+Pi's `session_compact_failed` event has no operation ID and can arrive during
+a later attempt. If the signal never fires and Pi never writes the acknowledgement,
+the next request rejects the unpaired barrier when it reads the branch.
+
+With host-managed compaction, Pi or another extension chooses the summary and
+cut. Spine supplies folded inputs and anchors its barrier to the checkpoint Pi
+saved. See [host-managed compaction](../packages/plugin/README.md#host-managed-compaction).
 
 Two recovery capabilities are intentionally not simulated:
 

@@ -47,7 +47,8 @@ export interface ChildHost {
   pi: ExtensionAPI;
   ctx: ExtensionContext;
   compactionMode: PiCompactionOwnership;
-  childInvocation: ChildLauncher;
+  /** A disabled host can recover saved outcomes but cannot start a process. */
+  childInvocation: ChildLauncher | null;
 }
 
 function childRuntimeFlags(ctx: ExtensionContext): string[] {
@@ -95,6 +96,7 @@ export async function withChildCommand<T>(
   run: (exec: (prompt: string) => ReturnType<ExtensionAPI["exec"]>) => Promise<T>,
 ): Promise<T> {
   signal.throwIfAborted();
+  if (childInvocation === null) throw new Error("Spine Spawn is disabled");
   const activeExtensionPath = resolveActiveExtensionPath(pi);
   const defaultExtensionPath = activeExtensionPath ?? EXTENSION_MODULE_PATH;
   const invocation: PiChildInvocation = typeof childInvocation === "function"

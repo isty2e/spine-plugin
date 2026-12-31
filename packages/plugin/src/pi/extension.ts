@@ -51,18 +51,26 @@ import {
 } from "./lifecycle.js";
 import {
   isPiHostSystemMessage,
-  materializePiContext,
   materializePiContextCells,
+  messageId,
+  projectedText,
   retainProjection,
+  sourceCharacterContent,
+  withoutAnyReasoning,
+  withoutSpineFields,
   type MaterializedPiContextCell,
   type PiAgentMessage,
   type PiSourceBindings,
+  type PiToolCall,
+  type WrittenBy,
 } from "./messages.js";
 import { resolvePiInvocation } from "./invocation.js";
 import { linesComponent } from "./tui-width.js";
 import {
+  PI_ARCHIVE_ENTRY_TYPE,
   PI_COMPACT_ENTRY_TYPE,
   type PiCompactionOwnership,
+  type PiSpineArchiveEntry,
 } from "./protocol.js";
 import { LivePiBranch, lowerBound, planPiBranch } from "./branch.js";
 import {
@@ -149,6 +157,12 @@ export interface CreatePiExtensionOptions {
   compaction?: PiCompactionOwnership | Compactor;
   /** Whether the host replays a fixed pre-checkpoint window on this route, including during compaction. */
   hostReplaysKept?: (checkpoint: CompactionEntry, ctx: ExtensionContext) => boolean | Promise<boolean>;
+  /**
+   * Whether the model may start Spawn children (default `true`). When `false`,
+   * `spine_spawn` is neither registered nor mentioned in the prompt, a call to it
+   * is blocked, and no child runs again after a restart. Saved trees still open.
+   */
+  enableSpawn?: boolean;
   runtimeFactory?: PiExtensionRuntimeFactory;
   childInvocation?: PiChildInvocationFactory;
   onSessionReady?: (info: {
@@ -193,6 +207,7 @@ interface ActivePiSession {
 }
 
 interface MutableSessionSlot {
+  readonly availableTools: readonly SpineToolName[];
   mode: PiSpineMode | "off" | undefined;
   current: ActivePiSession | null;
   initialization: Promise<ActivePiSession> | null;
@@ -202,6 +217,8 @@ interface MutableSessionSlot {
   pendingSpineCompaction: PendingSpineCompaction | null;
   treeDisplay: SpineTreeDisplay;
   samplingLeaf: string | null;
+  /** The last request was sent without new folds. */
+  unfolded: boolean;
 }
 
 /** Creates a real Pi extension factory backed by the packaged Node/WASM SDK. */
@@ -243,7 +260,8 @@ function activatePiExtension(
   // Ownership is decided at session_start, after every extension factory has
   // registered its synchronous mode responder. Load order cannot select mode.
   const compactionOwnerEvent = "pi:compaction-owner:v1";
-  const configToml = loadSpineConfigToml();
+  const spawnEnabled = options.enableSpawn !== false;
+  const configToml = spawnEnabled ? loadSpineConfigToml() : withoutSpawnGuidance(loadSpineConfigToml());
   const runtimeFactory = options.runtimeFactory ?? {
     create: (thread: string) => createPiRuntime(thread, configToml),
   };
@@ -262,6 +280,7 @@ function activatePiExtension(
     type: "string",
   });
   const slot: MutableSessionSlot = {
+    availableTools: PI_SPINE_TOOL_NAMES.filter(name => spawnEnabled || name !== "spine_spawn"),
     mode: undefined,
     current: null,
     initialization: null,
@@ -271,6 +290,7 @@ function activatePiExtension(
     pendingSpineCompaction: null,
     treeDisplay: new SpineTreeDisplay(),
     samplingLeaf: null,
+    unfolded: false,
   };
   const catalog = loadCanonicalSpineTools(configToml);
   registerSpineTools(pi, slot, catalog, "direct");
@@ -328,6 +348,11 @@ function activatePiExtension(
   });
 }
 
+/** The optional guidance is one paragraph in the JIT prompt. Keep the tool schema for replay. */
+function withoutSpawnGuidance(configToml: string): string {
+  return configToml.replace(/^Consider spine_spawn\b[^\n]*\n\r?\n/m, "");
+}
+
 function registerSpineTools(
   pi: ExtensionAPI,
   slot: MutableSessionSlot,
@@ -337,6 +362,7 @@ function registerSpineTools(
   for (const tool of catalog) {
     const name = tool.name;
     if (!isSpineToolName(name)) throw new Error(`unknown Spine tool ${name}`);
+    if (!slot.availableTools.includes(name)) continue;
     if (name === "spine_spawn") {
       // The tool only acknowledges: the Spawn is staged at tool_call, and the
       // children start after this turn commits their births (turn_end).
@@ -426,7 +452,7 @@ function sessionTreeVisible(ctx: ExtensionContext): boolean {
   return false;
 }
 
-function branchSwitch(branch: readonly SessionEntry[]) {
+function branchSwitch(branch: readonly SessionEntry[], available: readonly SpineToolName[]) {
   let laterSystemMessage = false;
   for (let i = branch.length - 1; i >= 0; i--) {
     const entry = branch[i]!;
@@ -434,7 +460,7 @@ function branchSwitch(branch: readonly SessionEntry[]) {
     if (entry.type !== "custom" || entry.customType !== SWITCH_ENTRY) continue;
     const data = entry.data;
     if (isRecord(data) && typeof data.enabled === "boolean" && Array.isArray(data.tools)) {
-      return { enabled: data.enabled, tools: data.tools.filter(isSpineToolName), laterSystemMessage };
+      return { enabled: data.enabled, tools: data.tools.filter(isSpineToolName).filter(name => available.includes(name)), laterSystemMessage };
     }
   }
   return undefined;
@@ -456,6 +482,7 @@ function releaseSession(slot: MutableSessionSlot): void {
   slot.generation += 1;
   takePendingCompaction(slot);
   slot.samplingLeaf = null;
+  slot.unfolded = false;
   disposeCurrent(slot);
   slot.initialization = null;
   slot.treeDisplay.reset();
@@ -472,7 +499,7 @@ function registerLifecycleHandlers(
   publishCommitted?: (record: PostCommitRecord) => Promise<void>,
 ): void {
   const { onSessionReady, onSamplingCommitPublication, onSamplingCommit } = options;
-  let childInvocation: ChildLauncher;
+  let childInvocation: ChildLauncher | null = null;
   let childMode = false;
   let stopParentWatch: (() => void) | null = null;
   let compacting = false;
@@ -480,36 +507,40 @@ function registerLifecycleHandlers(
   registerSpineTreeNavigation(pi, ctx => {
     if (slot.mode !== "sdk" && slot.mode !== "off") throw new Error("This session does not control Spine.");
     // Appending an entry changes the branch tip that compaction is committing.
-    if (compacting) throw new Error("Wait for compaction to finish before toggling the tree.");
+    if (compacting || slot.pendingSpineCompaction) throw new Error("Wait for compaction to finish before toggling the tree.");
     const visible = !slot.treeDisplay.visible;
     pi.appendEntry(TREE_VISIBILITY_ENTRY, { sessionId: ctx.sessionManager.getSessionId(), visible });
     slot.treeDisplay.visible = visible;
     return visible;
   });
 
-  const switchable = options.compaction === "host" || compactor !== undefined;
-  const activeSpineTools = () => pi.getActiveTools().filter(isSpineToolName);
-  function setSpineTools(names: readonly SpineToolName[]): void {
-    pi.setActiveTools([...pi.getActiveTools().filter(name => !isSpineToolName(name)), ...names]);
-  }
-
-  async function replayedEntries(branch: ReturnType<LivePiBranch["read"]>, ctx: ExtensionContext) {
+  async function replayedEntries(
+    branch: ReturnType<LivePiBranch["read"]>,
+    ctx: ExtensionContext,
+    projected?: readonly ProjectedSessionEntry[],
+  ) {
     const { entries, checkpointIndex: at } = branch;
     const end = entries.length;
     const checkpoint = entries[at];
     if (checkpoint?.type !== "compaction" || !await options.hostReplaysKept?.(checkpoint, ctx)) return;
     const retained = new Set<string>();
-    for (let i = 0; i < at; i++) retained.add(entries[i]!.id);
+    for (let i = 0; i <= at; i++) retained.add(entries[i]!.id);
     // Only the final Pi view matters: a later edit can undo an earlier one.
     // A checkpoint's projection is a prefix of the current projection by entry.
     if (entries.some((entry, i) => i > at && i < end && entry.type === "context_edit" && retained.has(entry.targetId))) {
       const saved = buildSessionProjection(entries.slice(0, at + 1)).entries;
-      const current = buildSessionProjection(entries.slice(0, end)).entries;
+      const current = projected ?? buildSessionProjection(entries.slice(0, end)).entries;
       if (saved.some((entry, i) => !isDeepStrictEqual(entry.messages, current[i]?.messages))) {
         throw new PiContextConflict("A retained message differs from its checkpoint. Native replay would send the old version. Branch before compaction or switch to a portable summary and reload.");
       }
     }
     return retained;
+  }
+
+  const switchable = options.compaction === "host" || compactor !== undefined;
+  const activeSpineTools = () => pi.getActiveTools().filter(isSpineToolName).filter(name => slot.availableTools.includes(name));
+  function setSpineTools(names: readonly SpineToolName[]): void {
+    pi.setActiveTools([...pi.getActiveTools().filter(name => !isSpineToolName(name)), ...names]);
   }
 
   function disable(): void {
@@ -534,7 +565,7 @@ function registerLifecycleHandlers(
     await guardHook(pi, slot, ctx, { hook, stage: "initialize_session" }, async () => {
       if (switchable && !childMode) {
         const branch = ctx.sessionManager.getBranch();
-        const saved = branchSwitch(branch);
+        const saved = branchSwitch(branch, slot.availableTools);
         if (saved?.enabled === false) {
           if (slot.mode === "off") releaseSession(slot);
           else disable();
@@ -589,7 +620,7 @@ function registerLifecycleHandlers(
         ctx.ui.notify(slot.mode === "off" ? "Spine is off."
           : slot.fault ? "Spine is faulted."
           : tools.length === 0 ? "Spine is on, but its tools are inactive."
-          : tools.length === PI_SPINE_TOOL_NAMES.length ? "Spine is on."
+          : tools.length === slot.availableTools.length ? "Spine is on."
           : "Spine is on. Active tools: " + tools.join(", "), "info");
       };
       if (!action || action === "status") return status();
@@ -623,7 +654,7 @@ function registerLifecycleHandlers(
       if (!resuming && slot.fault !== null) return status();
       const active = activeSpineTools();
       const branch = ctx.sessionManager.getBranch();
-      const saved = branchSwitch(branch);
+      const saved = branchSwitch(branch, slot.availableTools);
       const missing = missingSwitchTools(saved, active);
       if (!resuming && active.length && !missing.length) return status();
       const leaf = branch.at(-1)?.id;
@@ -636,7 +667,7 @@ function registerLifecycleHandlers(
           }
           expose("direct");
         }
-        const selection = saved?.tools.length ? saved.tools : PI_SPINE_TOOL_NAMES;
+        const selection = saved?.tools.length ? saved.tools : slot.availableTools;
         setSpineTools(!resuming && active.length ? [...active, ...missing] : selection);
         const tools = activeSpineTools();
         if (!tools.length) throw new Error("No Spine tools are available.");
@@ -663,7 +694,7 @@ function registerLifecycleHandlers(
     if (slot.mode !== "sdk" && slot.mode !== "off") return;
     // Pi loads prompt files after extension factories run. Snapshot only
     // explicit CLI inputs, before per-turn hooks add their own instructions.
-    childInvocation = options.childInvocation ?? resolvePiInvocation(process);
+    childInvocation = slot.availableTools.includes("spine_spawn") ? options.childInvocation ?? resolvePiInvocation(process) : null;
     compacting = false;
     if (ctx.mode === "tui") slot.treeDisplay.visible = sessionTreeVisible(ctx);
     childMode = pi.getFlag(CHILD_FLAG) === true;
@@ -697,6 +728,14 @@ function registerLifecycleHandlers(
   });
   pi.on("message_end", async (event, ctx) => {
     if (slot.mode !== "sdk") return;
+    // Pi saves what this hook returns, so each `context` request can name the entry it came from.
+    const { role } = event.message;
+    const message = role !== "user" && role !== "assistant" && role !== "toolResult" ? event.message :
+      Object.assign({ ...event.message }, {
+        spineMessageId: randomUUID(),
+        // Its reasoning follows a prefix that no folded request has.
+        ...(role === "assistant" && slot.unfolded ? { spineWithoutReasoning: true } : {}),
+      });
     await guardHook(pi, slot, ctx, { hook: "message_end", stage: "observe_message" }, async () => {
       const session = await requireSession(slot);
       // A user or custom steering/follow-up message can follow a context-only message that Pi
@@ -705,12 +744,10 @@ function registerLifecycleHandlers(
       if (event.message.role === "user" || event.message.role === "custom") {
         await observePersistedPiSources(session);
       }
-      await session.lifecycle.observeMessage(event.message as PiAgentMessage);
+      await session.lifecycle.observeMessage(message as PiAgentMessage);
     });
+    if (message !== event.message) return { message };
   });
-
-  // Pi uses one ExtensionContext for both phases of each request. Let normal
-  // context filters see the folded history before the provider takes it over.
   const replayPrefixes = new WeakMap<ExtensionContext, PiAgentMessage[]>();
   pi.on("context", async (event, ctx): Promise<{ messages?: ContextEvent["messages"] }> => {
     if (slot.mode !== "sdk") return {};
@@ -721,21 +758,25 @@ function registerLifecycleHandlers(
       assertCurrentSession(slot, session);
       const branch = session.branch.read();
       const leaf = branch.entries.at(-1)?.id ?? null;
-      const { latestContext, bindings } = session;
-      const view = projectBranch(bindings, branch, event);
-      let messages: PiAgentMessage[];
-      let replayPrefix: PiAgentMessage[] | undefined;
+      // Pin this request before the asynchronous route check. A subsequent
+      // branch read can append to the same arrays.
+      const projection = buildSessionProjection(branch.entries as SessionEntry[]);
+      const count = branch.sources.length;
+      let replayed: ReadonlySet<string> | undefined;
       if (branch.checkpointIndex >= 0 && options.hostReplaysKept && getCompactionMode() === "host") {
-        // Pin the rendered view before the provider check can yield to another branch read.
-        const cells = materializePiContextCells(latestContext, bindings, view);
-        const replayed = await replayedEntries(branch, ctx);
+        replayed = await replayedEntries(branch, ctx, projection.entries);
         assertCurrentSession(slot, session);
-        if (replayed) replayPrefix = snapshotReplayPrefix(cells, replayed);
-        messages = cells.map(item => item.message);
-      } else {
-        messages = materializePiContext(latestContext, bindings, view);
       }
-
+      const sources = count === branch.sources.length ? branch.sources : branch.sources.slice(0, count);
+      const { messages, unfolded, replayLength } = materializeFromBranch(
+        session.latestContext, session.bindings, projection, sources, event, replayed,
+      );
+      if (unfolded && !slot.unfolded) {
+        const notice = `Spine sent a request without folding it: ${unfolded}`;
+        if (ctx.hasUI) ctx.ui.notify(notice, "warning");
+        else console.error(notice);
+      }
+      slot.unfolded = unfolded !== null;
       // Pi calls the context hook exactly once per agent-loop model request, and every
       // such request ends in turn_end, so the hook opens the sampling. Provider
       // requests are not samplings: Pi's cache warmer replays the last one through
@@ -747,7 +788,9 @@ function registerLifecycleHandlers(
       // A natural continuation can consume a result without a separate wake.
       session.spawn.sampled(branch.entered);
       renderSpineTree(ctx, slot, session);
-      if (replayPrefix) replayPrefixes.set(ctx, replayPrefix);
+      // The following filters can edit nested content in place. Protect only
+      // the rendered prefix the provider would replace with its own snapshot.
+      if (replayed) replayPrefixes.set(ctx, structuredClone(messages.slice(0, replayLength)));
       return { messages: messages as ContextEvent["messages"] };
     } catch (cause) {
       // Shutdown already cancelled this operation, and its ctx is now stale.
@@ -773,7 +816,7 @@ function registerLifecycleHandlers(
     }
     if (seen === prefix.length && prefix[0]?.role === "compactionSummary") return { messages };
     faultAndAbort(pi, slot, ctx, { hook: "context_with_system", stage: "native_replay" },
-      new PiContextConflict("A context filter changed the checkpoint or retained messages. Native replay cannot apply this change. Use a portable summary or branch before compaction."));
+      new PiContextConflict());
     return { messages: event.messages.filter(message => message.role === "system") };
   });
 
@@ -901,12 +944,6 @@ function registerLifecycleHandlers(
     });
   });
 
-  function failPendingCompaction(ctx: ExtensionContext, hook: string): void {
-    if (!takePendingCompaction(slot)) return;
-    faultAndAbort(pi, slot, ctx, { hook, stage: "post_compact_abort" },
-      new Error("Pi did not acknowledge the completed Spine compaction"));
-  }
-
   pi.on(
     "session_before_compact",
     async (
@@ -974,13 +1011,21 @@ function registerLifecycleHandlers(
       const barrier = buildCompactBarrier(source, replacementMessages.length);
       await session.lifecycle.compact(barrier, replacementMessages, [null, ...retained.entryIds]);
       if (slot.current !== session) return { cancel: true };
-      const onAbort = () => failPendingCompaction(ctx, "session_before_compact");
-      slot.pendingSpineCompaction = {
+      // Only this signal identifies the operation. A delayed session_compact_failed
+      // can belong to an earlier attempt that never reached Spine.
+      const onAbort = () => {
+        if (slot.pendingSpineCompaction !== expected) return;
+        takePendingCompaction(slot);
+        faultAndAbort(pi, slot, ctx, { hook: "session_before_compact", stage: "post_compact_abort" },
+          new Error("Pi did not acknowledge the completed Spine compaction"));
+      };
+      const expected: PendingSpineCompaction = {
         summary: compaction.summary,
         firstKeptEntryId: retained.firstKeptEntryId,
         tokensBefore: event.preparation.tokensBefore,
         removeAbortListener: () => event.signal.removeEventListener("abort", onAbort),
       };
+      slot.pendingSpineCompaction = expected;
       renderSpineTree(ctx, slot, session);
       event.signal.addEventListener("abort", onAbort, { once: true });
       if (event.signal.aborted) {
@@ -999,7 +1044,6 @@ function registerLifecycleHandlers(
   });
   pi.on("session_compact_failed", async (event, ctx) => {
     compacting = false;
-    failPendingCompaction(ctx, "session_compact_failed");
     const session = slot.current;
     if (session && slot.fault === null) {
       await guardHook(pi, slot, ctx, { hook: event.type, stage: "deliver_children" }, async () => {
@@ -1119,11 +1163,11 @@ function piToolState(branchEntries: readonly SessionEntry[]) {
   const tools = new Map<string, PiToolDeclaration>();
   let recorded = false;
   for (const entry of branchEntries) {
-    // Pi derives compaction snapshots from these same system messages.
-    if (entry.type !== "message" || entry.message.role !== "system") continue;
+    const message = entry.type === "message" ? entry.message : entry.type === "compaction" ? entry.systemMessage : undefined;
+    if (message?.role !== "system") continue;
     recorded = true;
-    for (const { name } of entry.message.toolsRemoved ?? []) tools.delete(name);
-    for (const added of entry.message.toolsAdded ?? []) tools.set(added.name, added);
+    for (const { name } of message.toolsRemoved ?? []) tools.delete(name);
+    for (const added of message.toolsAdded ?? []) tools.set(added.name, added);
   }
   return { tools: [...tools.values()], recorded };
 }
@@ -1193,47 +1237,337 @@ function bindBranchEntries(bindings: PiSourceBindings, sources: readonly PiRepla
   if (sources) bindings.assignEntryIds(sources.map(source => source.entryId));
 }
 
-class PiContextConflict extends Error {}
-
 // Pi structured-clones the hook input (e.g. Buffer becomes Uint8Array).
 function matchesPiCopy(message: unknown, incoming: unknown): boolean {
   return isDeepStrictEqual(message, incoming) || isDeepStrictEqual(structuredClone(message), incoming);
 }
 
-function projectBranch(
-  bindings: PiSourceBindings,
-  { entries, sources }: ReturnType<LivePiBranch["forProjection"]>,
-  request: ContextEvent | null,
-) {
-  const projection = buildSessionProjection(entries as SessionEntry[]);
-  if (request) {
-    // A context handler returns messages without entry IDs. Folding the branch
-    // over a changed list could silently undo a deletion or a redaction.
-    const expected = projection.messages.filter(message => !isPiHostSystemMessage(message));
-    const incoming = request.messages;
-    if (incoming.length !== expected.length || expected.some((message, i) => !matchesPiCopy(message, incoming[i]))) {
-      throw new PiContextConflict("Pi context changed before Spine could fold it. Load Spine before other context transformers and reload.");
-    }
-  }
-  const projectedMessages = branchMessages(projection.entries);
-  bindBranchEntries(bindings, sources);
-  return { projectedMessages };
+function toolCalls(message: PiAgentMessage): PiToolCall[] {
+  return message.role !== "assistant" || !Array.isArray(message.content) ? [] :
+    message.content.filter((part): part is PiToolCall => part.type === "toolCall");
 }
 
-// Later handlers may edit nested content in place. Keep a private copy of
-// just the messages we must compare against the provider's fixed history.
-function snapshotReplayPrefix(
-  cells: readonly MaterializedPiContextCell[],
-  replayed: ReadonlySet<string>,
-): PiAgentMessage[] {
-  const prefix: PiAgentMessage[] = [];
-  for (const { message, origin } of cells) {
-    if (message.role === "compactionSummary" || origin.type === "retained" ||
-        (origin.type === "entry" && replayed.has(origin.entryId))) {
-      prefix.push(structuredClone(message));
+/**
+ * The call each reply changed the tree with, by entry, as Pi's list has it, or undefined if a refused one looks the same.
+ * Spine refused any other call of the reply, which wrote nothing.
+ */
+function committedCalls(entries: readonly ProjectedSessionEntry[]): Map<string, PiToolCall | undefined> {
+  const calls = new Map<string, PiToolCall | undefined>();
+  let reply: { id: string; before: string[]; now: PiToolCall[] } | undefined;
+  for (const { sourceEntry: entry, messages: [message] } of entries) {
+    const saved = entry.type === "message" ? entry.message as PiAgentMessage : undefined;
+    if (saved?.role === "assistant") reply = { id: entry.id, before: callIds(saved), now: message ? toolCalls(message as PiAgentMessage) : [] };
+    if (entry.type !== "custom" || entry.customType !== PI_ARCHIVE_ENTRY_TYPE) continue;
+    const { record } = entry.data as PiSpineArchiveEntry;
+    const execution = record.type === "sampling_commit" ? record.record.executions[0] : undefined;
+    if (!execution || !reply) continue;
+    const { id, before, now } = reply;
+    const same = now.filter(call => call.name === `spine_${execution.operation.type}`);
+    const named = same.filter(call => call.id === execution.origin.execution_ref);
+    // A saved edit stays in its message, so there the one call with a new id is enough.
+    const found = named.length > 0 ? named : same.filter(call => !before.includes(call.id));
+    if (found.length > 0) calls.set(id, found.length === 1 ? found[0] : undefined);
+  }
+  return calls;
+}
+
+function callIds(message: PiAgentMessage): string[] {
+  return message.role === "toolResult" ? [message.toolCallId] : toolCalls(message).map(call => call.id);
+}
+
+function messageKind(message: PiAgentMessage): string {
+  return message.role === "custom" ? `custom:${message.customType}` : message.role;
+}
+
+/** What identifies a message, best first: Spine's id, a tool call id, being unchanged, or the little that is left. */
+function messageKeys(message: PiAgentMessage): string[][] {
+  const kind = messageKind(message);
+  const id = messageId(message);
+  const ids = id === undefined ? [] : [`id ${id}`];
+  const at = `${kind} at ${message.timestamp}`;
+  // Pi rebuilds the other roles from its own record, which cannot hold an id.
+  const rebuiltByPi = message.role !== "user" && message.role !== "assistant" && message.role !== "toolResult";
+  return [
+    ids,
+    callIds(message).map(call => `${kind} call ${call}`),
+    [`${at} ${sourceCharacterContent(message)}`],
+    rebuiltByPi ? [at] : ids,
+  ];
+}
+
+/** Where each key is found. A key that two messages share identifies neither. */
+function indexKeys(messages: readonly string[][][]): Map<string, number> {
+  const byKey = new Map<string, number>();
+  messages.forEach((keys, index) => {
+    for (const key of new Set(keys.flat())) byKey.set(key, byKey.has(key) ? -1 : index);
+  });
+  return byKey;
+}
+
+/** The index of the message that made each result's call, or -1. Some providers use a call id again in a later message. */
+function indexCallers(messages: readonly PiAgentMessage[]): number[] {
+  const last = new Map<string, number>();
+  return messages.map((message, at) => {
+    if (message.role === "toolResult") return last.get(message.toolCallId) ?? -1;
+    callIds(message).forEach(id => last.set(id, at));
+    return -1;
+  });
+}
+
+/** The calls that one of Pi's messages made under one id, which can be two. */
+interface KnownCalls {
+  place: number;
+  calls: PiToolCall[];
+}
+
+/**
+ * Which of Pi's calls each call of a request is, by message. Its result tells, even under a new id. Without a result, an
+ * id tells if only one of Pi's messages used it. Nothing else does: not the place, nor the message the call is in.
+ */
+function traceCalls(
+  known: readonly PiAgentMessage[],
+  incoming: readonly PiAgentMessage[],
+  places: readonly number[],
+): (KnownCalls | undefined)[][] {
+  const made = known.map((message, place) => {
+    const ids = new Map<string, KnownCalls>();
+    for (const call of toolCalls(message)) ids.set(call.id, { place, calls: [...ids.get(call.id)?.calls ?? [], call] });
+    return ids;
+  });
+  const byId = new Map<string, KnownCalls | undefined>();
+  for (const ids of made) ids.forEach((calls, id) => byId.set(id, byId.has(id) ? undefined : calls));
+  const knownCallers = indexCallers(known);
+  const answered = new Map<string, KnownCalls | undefined>();
+  indexCallers(incoming).forEach((caller, at) => {
+    if (caller < 0) return;
+    const [id] = callIds(incoming[at]!);
+    const result = known[places[at]!];
+    const calls = result && made[knownCallers[places[at]!]!]?.get(callIds(result)[0]!);
+    const key = `${caller} ${id}`;
+    answered.set(key, answered.has(key) && answered.get(key) !== calls ? undefined : calls);
+  });
+  const traced = incoming.map((message, at) => toolCalls(message).map(({ id }) =>
+    answered.has(`${at} ${id}`) ? answered.get(`${at} ${id}`) : byId.get(id)));
+  // More calls than Pi made cannot all be Pi's.
+  const claims = new Map<KnownCalls | undefined, number>();
+  for (const calls of traced.flat()) claims.set(calls, (claims.get(calls) ?? 0) + 1);
+  return traced.map(list => list.map(calls => calls && claims.get(calls)! > calls.calls.length ? undefined : calls));
+}
+
+/** The index in Pi's list of each incoming message, or -1, and which of Pi's calls it has. */
+function matchMessages(known: readonly PiAgentMessage[], incoming: readonly PiAgentMessage[]) {
+  const keys = incoming.map(messageKeys);
+  const knownKeys = known.map(messageKeys);
+  const byKey = indexKeys(knownKeys);
+  const again = indexKeys(keys);
+  const places = incoming.map(() => -1);
+  const taken = new Set([-1]);
+  // One kind of key at a time for the whole request, so a weak match takes no message that a better one names.
+  for (let kind = 0; kind < 4; kind += 1) {
+    keys.forEach((kinds, at) => {
+      if (places[at]! >= 0) return;
+      // Parts of a split message can share its id. The call id tells which part is the call.
+      const usable = kinds[kind]!.filter(key => kind > 0 || again.get(key) === at);
+      places[at] = usable.map(key => byKey.get(key) ?? -1).find(index => !taken.has(index)) ?? -1;
+      taken.add(places[at]!);
+    });
+  }
+  const calls = traceCalls(known, incoming, places);
+  // A message stands for one of Pi's only if all its calls are known to be from there. A result goes with its call.
+  calls.forEach((list, at) => {
+    if (list.some(call => call?.place !== places[at])) places[at] = -1;
+  });
+  indexCallers(incoming).forEach((caller, at) => {
+    if (caller >= 0 && places[caller]! < 0) places[at] = -1;
+  });
+  return { places, calls };
+}
+
+class PiContextConflict extends Error {
+  constructor(message = "A context filter changed the checkpoint or retained messages. Native replay cannot apply this change. Use a portable summary or branch before compaction.") {
+    super(message);
+  }
+}
+
+interface ReplayWindow {
+  ids: ReadonlySet<string>;
+  rawLength: number;
+  lastEntry: number;
+}
+
+// A retained fold may stand for many Pi messages. Count the copies we
+// actually rendered, not the number Pi supplied before folding.
+function replayLength(cells: readonly MaterializedPiContextCell[], window: ReplayWindow | undefined): number {
+  if (!window) return 0;
+  let length = 0;
+  for (const { origin } of cells) {
+    const fixed = origin.type === "retained" || (origin.type === "entry" && window.ids.has(origin.entryId));
+    if (!fixed) break;
+    length++;
+  }
+  return length;
+}
+
+function unlinkedRequest(request: readonly PiAgentMessage[], replay?: ReplayWindow): MaterializedRequest {
+  return {
+    messages: withoutAnyReasoning(request.map(withoutSpineFields)),
+    replayLength: replay?.rawLength ?? 0,
+    unfolded: replay
+      ? "this checkpoint lacks the entry IDs needed to separate retained messages from new ones. Using Pi's original replay window."
+      : "an extension changed messages, and this older session does not record which entries they are. Load Spine before the extension that did this.",
+  };
+}
+
+/** What a request sends, and why Spine could not fold it, if it could not. */
+interface MaterializedRequest {
+  messages: PiAgentMessage[];
+  unfolded: string | null;
+  replayLength: number;
+}
+
+/** Fold the messages earlier handlers left, not the branch, so nothing they removed comes back. */
+function foldEditedRequest(
+  published: PublishedContext,
+  bindings: PiSourceBindings,
+  entries: readonly ProjectedSessionEntry[],
+  sources: readonly PiReplaySource[],
+  request: readonly PiAgentMessage[],
+  replay?: ReplayWindow,
+): MaterializedRequest {
+  // The fixed prefix was checked for equality against Pi's projection.
+  // A copy in the tail must not claim a retained message or its tool call.
+  const incoming = replay ? request.slice(replay.rawLength) : request;
+  const projected = branchMessages(entries);
+  const known = entries.flatMap(({ sourceEntry: { id } }, pos) => replay?.ids.has(id) ? [] :
+    projected.get(id)!.map((message, slot) => ({ id, pos, slot, message })));
+  const { places, calls } = matchMessages(known.map(item => item.message), incoming);
+  // A call that changed the tree and is gone while an unknown one is there can be the same call, rewritten or moved.
+  // Then nothing may repeat what it said, so this request opens no new fold.
+  const committed = committedCalls(entries);
+  const now = new Map<string, PiToolCall>();
+  let unknown = false;
+  incoming.forEach((message, at) => toolCalls(message).forEach((call, i) => {
+    if (!(CONTROL_TOOLS as readonly string[]).includes(call.name)) return;
+    const from = calls[at]![i];
+    const same = from?.calls.filter(({ name }) => name === call.name) ?? [];
+    const id = known[from?.place ?? -1]?.id ?? "";
+    if (same.length !== 1) unknown = true;
+    else if (same[0] === committed.get(id)) now.set(id, call);
+  }));
+  const rewritten = new Set(unknown ? [...committed.keys()].filter(id => !now.has(id) && !replay?.ids.has(id)) : []);
+  const publication = rewritten.size === 0 ? published : bindings.withoutFolds(published);
+
+  const projectedMessages = new Map(entries.map(({ sourceEntry: { id } }) =>
+    [id, replay?.ids.has(id) ? projected.get(id)! : [] as PiAgentMessage[]]));
+  const own: { after: number; message: PiAgentMessage }[] = [];
+  let after = replay?.lastEntry ?? -1;
+  incoming.forEach((message, at) => {
+    const source = known[places[at]!];
+    if (source === undefined) {
+      own.push({ after, message: withoutSpineFields(message) });
+      return;
+    }
+    after = source.pos;
+    projectedMessages.get(source.id)![source.slot] = message;
+  });
+  // Reasoning is only valid behind the prefix it was sampled behind, and nothing says which one an unknown message had.
+  withoutAnyReasoning(own.map(item => item.message)).forEach((message, i) => { own[i]!.message = message; });
+  own.sort((a, b) => a.after - b.after);
+
+  const cells = materializeWithEdits(publication, bindings, entries, sources, projectedMessages, new Map([...committed, ...now]))
+    .filter(({ writtenBy }) => !rewritten.has(writtenBy?.entryId ?? ""));
+  // Without its entry, a source renders from Spine's own copy, which lacks the edit.
+  if (cells.some(({ origin }) => origin.type === "unlinked" || (origin.type === "entry" && !projected.has(origin.entryId))) &&
+    (replay || !matchesPiCopy(projected, projectedMessages))) {
+    return unlinkedRequest(request, replay);
+  }
+  const locate = indexCompactionSources(sources, entries, cells, publication.projection);
+  const messages: PiAgentMessage[] = [];
+  let next = 0;
+  let pos = -1;
+  for (const cell of cells) {
+    pos = Math.max(pos, locate(cell, pos)?.pos ?? pos);
+    while (next < own.length && own[next]!.after < pos) messages.push(own[next++]!.message);
+    messages.push(cell.message);
+  }
+  while (next < own.length) messages.push(own[next++]!.message);
+  const fixed = replayLength(cells, replay);
+  return rewritten.size === 0 ? { messages, unfolded: null, replayLength: fixed } : {
+    replayLength: fixed,
+    messages: withoutAnyReasoning(messages),
+    unfolded: "an extension rewrote a Spine call, and Spine cannot tell which one it was. Load Spine before the extension that did this.",
+  };
+}
+
+/** Spine repeats what its calls say. It says it as the call is now, after edits by Pi or by an earlier handler. */
+function materializeWithEdits(
+  context: PublishedContext,
+  bindings: PiSourceBindings,
+  entries: readonly ProjectedSessionEntry[],
+  sources: readonly PiReplaySource[],
+  projectedMessages: ReadonlyMap<string, readonly PiAgentMessage[]>,
+  // A call dropped from this request leaves the text as Pi has it, and one dropped from Pi's list as it is here.
+  calls: ReadonlyMap<string, PiToolCall | undefined> = committedCalls(entries),
+): MaterializedPiContextCell[] {
+  const entryAt = new Map(sources.map(({ boundary, entryId }) => [boundary, entryId]));
+  const nodes = new Map(context.projection.nodes.map(node => [node.id.join("."), node]));
+  const births = new Map<string, number>();
+  return materializePiContextCells(context, bindings, { projectedMessages }).map(cell => {
+    const { origin, message } = cell;
+    if (origin.type !== "projection" && origin.type !== "retained") return cell;
+    let writtenBy = origin.type === "retained" ? origin.writtenBy : undefined;
+    if (origin.type === "projection") {
+      // What a call wrote starts at that call.
+      const entryId = entryAt.get(projectedSpan(origin.item, nodes)?.start ?? -1);
+      if (entryId) {
+        const task = births.get(entryId) ?? 0;
+        writtenBy = { entryId, task };
+        if ("MemorySlot" in origin.item && "Birth" in origin.item.MemorySlot) births.set(entryId, task + 1);
+      }
+    }
+    const content = projectedText(message, calls.get(writtenBy?.entryId ?? ""), writtenBy?.task ?? 0);
+    return content === undefined ? { ...cell, writtenBy } : { ...cell, writtenBy, message: { ...message, content } as PiAgentMessage };
+  });
+}
+
+function materializeFromBranch(
+  published: PublishedContext,
+  bindings: PiSourceBindings,
+  projection: ReturnType<typeof buildSessionProjection>,
+  sources: readonly PiReplaySource[] | null,
+  request: ContextEvent | null,
+  replayed?: ReadonlySet<string>,
+): MaterializedRequest {
+  bindBranchEntries(bindings, sources);
+  let replay: ReplayWindow | undefined;
+  if (replayed) {
+    let rawLength = 0;
+    let lastEntry = -1;
+    for (const { sourceEntry, messages } of projection.entries) {
+      if (!replayed.has(sourceEntry.id)) break;
+      lastEntry++;
+      for (const message of messages) if (!isPiHostSystemMessage(message)) rawLength++;
+    }
+    replay = { ids: replayed, rawLength, lastEntry };
+  }
+  if (request) {
+    const expected = projection.messages.filter(message => !isPiHostSystemMessage(message));
+    const incoming = request.messages;
+    const differentLength = incoming.length !== expected.length;
+    const changed = differentLength && !replay ? -1
+      : expected.findIndex((message, i) => !matchesPiCopy(message, incoming[i]));
+    if (replay && changed >= 0 && changed < replay.rawLength) throw new PiContextConflict();
+    if (changed >= 0 || differentLength) {
+      return foldEditedRequest(published, bindings, projection.entries, sources ?? [], incoming as PiAgentMessage[], replay);
     }
   }
-  return prefix;
+  const cells = materializeWithEdits(published, bindings, projection.entries, sources ?? [], branchMessages(projection.entries));
+  // An old checkpoint without source IDs has no trustworthy rendered cut.
+  // Use the verified Pi prefix instead of guessing which copies to remove.
+  if (replay && request && cells.some(({ origin }) => origin.type === "unlinked")) {
+    return unlinkedRequest(request.messages as PiAgentMessage[], replay);
+  }
+  return { messages: cells.map(cell => cell.message), unfolded: null, replayLength: replayLength(cells, replay) };
 }
 
 async function initializeSession(
@@ -1242,7 +1576,7 @@ async function initializeSession(
   ctx: ExtensionContext,
   runtimeFactory: PiExtensionRuntimeFactory,
   compactionMode: PiCompactionOwnership,
-  childInvocation: ChildLauncher,
+  childInvocation: ChildLauncher | null,
   onSessionReady?: CreatePiExtensionOptions["onSessionReady"],
 ): Promise<ActivePiSession> {
   const sessionId = ctx.sessionManager.getSessionId();
@@ -1273,7 +1607,9 @@ async function initializeSession(
               pi.appendEntry(type, entry);
             },
             async materializeContext(context) {
-              return materializePiContext(context, bindings, projectBranch(bindings, live.forProjection(), null));
+              const { entries, sources } = live.forProjection();
+              const projection = buildSessionProjection(entries as SessionEntry[]);
+              return materializeFromBranch(context, bindings, projection, sources, null).messages;
             },
             async replaceContext({ transactionId, contextPlan, projection }) {
               // Commit observers see the SDK objects. Keep a private snapshot of the plan
@@ -1338,6 +1674,9 @@ function controlToolAdmission(
   input: Record<string, unknown>,
 ): { block: true; reason: string } | undefined {
   if (!CONTROL_TOOLS.includes(toolName as (typeof CONTROL_TOOLS)[number])) return undefined;
+  if (toolName === "spine_spawn" && !slot.availableTools.includes(toolName)) {
+    return { block: true, reason: "spine_spawn is disabled (enableSpawn: false)" };
+  }
   operationFromPiToolCall(toolName as (typeof CONTROL_TOOLS)[number], input);
   const fault = slot.fault ?? slot.current?.lifecycle.fault ?? null;
   if (fault !== null) {
@@ -1579,6 +1918,7 @@ interface PlacedMessage {
   pos: number;
   item: CompactionMessage;
   withoutReasoning?: boolean;
+  writtenBy?: WrittenBy | undefined;
 }
 
 function placeMessages(
@@ -1588,7 +1928,7 @@ function placeMessages(
   byEntry = branchMessages(entries),
 ): PlacedMessage[] {
   bindBranchEntries(session.bindings, sources);
-  const cells = materializePiContextCells(session.latestContext, session.bindings, { projectedMessages: byEntry });
+  const cells = materializeWithEdits(session.latestContext, session.bindings, entries, sources, byEntry);
   const locate = indexCompactionSources(sources, entries, cells, session.latestContext.projection);
   const placed: PlacedMessage[] = [];
   const checkpoint = entries[0]?.sourceEntry.type === "compaction";
@@ -1605,7 +1945,7 @@ function placeMessages(
     const location = locate(cell, lastPos);
     if (location === undefined) continue;
     lastPos = Math.max(lastPos, location.pos);
-    placed.push(location);
+    placed.push({ ...location, writtenBy: cell.writtenBy });
   }
   return placed;
 }
@@ -1843,7 +2183,7 @@ function hostCompactionReplacements(
     const position = omittedPosition(sourceEntry);
     if (position) byEntry.set(sourceEntry.id, [position]);
   }
-  for (const { pos, item, withoutReasoning } of placeMessages(session, previous, sources, byEntry)) {
+  for (const { pos, item, withoutReasoning, writtenBy } of placeMessages(session, previous, sources, byEntry)) {
     const at = previous[pos]!.sourceEntry.id;
     if (!kept.has(at) || item.message.role === "compactionSummary") continue;
     if ("entryId" in item) {
@@ -1857,7 +2197,7 @@ function hostCompactionReplacements(
       }
     } else {
       // A synthetic message has a place in the branch but no editable Pi source.
-      const retained = { at, coveredEntryIds: item.coveredEntryIds.filter(id => kept.has(id)) };
+      const retained = { at, coveredEntryIds: item.coveredEntryIds.filter(id => kept.has(id)), writtenBy };
       messages.push(retainProjection(item.message, retained));
       entryIds.push(null);
     }

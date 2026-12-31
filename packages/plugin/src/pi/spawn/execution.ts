@@ -279,7 +279,7 @@ export class ChildRecovery {
     }
     for (;;) {
       const { arrival } = result;
-      if (arrival.outcome === "completed") return arrival;
+      if (arrival.outcome === "completed" || job.childInvocation === null) return arrival;
       if (signal.aborted) return { ...arrival, outcome: "aborted" };
       const answer = this.#dialog.then(() => signal.aborted ? undefined : choose(job, result, live));
       this.#dialog = answer.then(() => undefined, () => undefined);

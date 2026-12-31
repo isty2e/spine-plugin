@@ -219,7 +219,7 @@ export class SpineTreeBrowser implements SpineTreeView {
     return output;
   }
 
-  private sectionLines(index: number, width: number): string[] {
+  private sectionLines(index: number, width: number): readonly string[] {
     let document = this.memoryDocuments.get(index);
     if (!document) {
       document = new Markdown(this.memorySections![index]!, 0, 0, this.options.markdownTheme);
