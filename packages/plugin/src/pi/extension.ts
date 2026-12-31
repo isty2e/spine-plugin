@@ -1482,14 +1482,15 @@ function foldEditedRequest(
     return unlinkedRequest(request, replay);
   }
   const locate = indexCompactionSources(sources, entries, cells, publication.projection);
-  const result: PiAgentMessage[] = [];
+  const messages: PiAgentMessage[] = [];
+  let next = 0;
   let pos = -1;
   for (const cell of cells) {
     pos = Math.max(pos, locate(cell, pos)?.pos ?? pos);
-    while (own.length > 0 && own[0]!.after < pos) result.push(own.shift()!.message);
-    result.push(cell.message);
+    while (next < own.length && own[next]!.after < pos) messages.push(own[next++]!.message);
+    messages.push(cell.message);
   }
-  const messages = result.concat(own.map(item => item.message));
+  while (next < own.length) messages.push(own[next++]!.message);
   const fixed = replayLength(cells, replay);
   return rewritten.size === 0 ? { messages, unfolded: null, replayLength: fixed } : {
     replayLength: fixed,
