@@ -299,7 +299,8 @@ Constraints in `"host"` mode:
 
 - Load Spine before an external compactor so it receives the folded
   `session_before_compact` lists. If it also transforms the checkpoint in
-  `context`, [either order](#context-handler-order) works.
+  `context`, [either order](#context-handler-order) works unless the provider
+  [replays a fixed checkpoint](#codex-v2-replay).
 - In-place `session_before_compact` projection relies on Pi passing the same
   `preparation` object through the hook chain and into built-in `compact()`.
 - Host-compacted sessions cannot be reopened in default `"spine"` mode;
@@ -393,8 +394,7 @@ const text = (content: string | readonly { type: string; text?: string }[]) =>
   typeof content === "string" ? content : content.map((part) => part.text ?? "").join("");
 ```
 
-This one hands the folded branch to a compactor that reads `event.branchEntries`,
-such as Codex V2 in `@howaboua/pi-codex-provider`, loaded after Spine:
+This example hands the folded branch to a compactor that reads `event.branchEntries`:
 
 ```ts
 export default createPiExtension({
@@ -409,6 +409,28 @@ Low-level replay via `buildPiReplayPlan` takes matching
 `compactionMode: "spine" | "host"` (default `"spine"`) and a
 `projectSession` callback (such as Pi's `buildSessionProjection`) when
 replaying unanchored host compactions.
+
+### Codex V2 replay
+
+For Codex V2, load this fork's `packages/plugin/codex-v2.ts` before
+`@howaboua/pi-codex-conversion` and `@howaboua/pi-codex-provider`. The
+wrapper asks the provider whether it will replay the checkpoint for this
+request. If it won't, the usual [context handler order](#context-handler-order)
+applies.
+
+On a native replay route the provider already holds the checkpoint and
+the messages Pi retained. Filters can edit the conversation after that
+prefix. To see the folded history, run `context` filters after Spine and
+`context_with_system` filters before Spine. Pi runs all `context` handlers
+first. Spine checks the prefix at both hooks and removes the retained
+copies at `context_with_system`, leaving the checkpoint and system messages
+in place. Reserve later hooks for conversion and the provider.
+
+Changing that prefix stops the request: the provider would replay the old
+content even if Spine skipped folding. A saved edit to a retained message
+also blocks further native compaction, even if a fold hides the edit.
+Restore the original content and reload, branch before the checkpoint,
+or switch to a portable summary if one is available.
 
 ## Sampling boundary
 

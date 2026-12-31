@@ -164,9 +164,12 @@ function createHarness(sessionId = "host-compact-session", { ids = true } = {}) 
     for (const fn of handlers.get("context") ?? []) {
       const event = { type: "context", messages: messages.slice() };
       const r = await fn(event, ctx);
-      if (r?.messages) {
-        messages = structuredClone(r.messages);
-      }
+      // Pi clones the input once. Each filter sees what the preceding one returned.
+      messages = r?.messages ?? event.messages;
+    }
+    for (const fn of handlers.get("context_with_system") ?? []) {
+      const result = await fn({ type: "context_with_system", messages }, ctx);
+      messages = result?.messages ?? messages;
     }
     return messages;
   }
@@ -2951,6 +2954,116 @@ test("a later Pi edit can restore a retained source but not the inside of a fold
   await compactAt(h, later.id);
   check(await h.runTurn([], "after second compaction"));
   assert.equal(h.aborts, 0);
+});
+
+test("a provider replaying the retained window gets the checkpoint and only the new conversation", async (t) => {
+  const h = createHarness();
+  let replays = false;
+  let checkpoint;
+  createPiExtension({
+    compaction: "host",
+    async hostReplaysKept(entry) {
+      assert.equal(entry.id, checkpoint.id);
+      return replays;
+    },
+  })(h.api);
+  t.after(() => h.emit("session_shutdown"));
+  await h.emit("session_start");
+  const kept = await h.recordMessageEnd(user("retained"));
+  await closedNode(h, "A");
+  checkpoint = h.appendCompaction({ summary: "portable", firstKeptEntryId: kept.id, tokensBefore: 100 });
+  await h.emit("session_compact", { compactionEntry: checkpoint });
+  const question = await h.recordMessageEnd(user("draft"));
+  h.edit(question, { content: "new question" });
+  replays = true;
+  let seen;
+  h.api.on("context", ({ messages }) => {
+    seen = JSON.stringify(messages);
+    return { messages: messages.map(m => m.role === "user" && m.content.includes("new question")
+      ? { ...m, content: "filtered question" } : m) };
+  });
+  h.edit(kept, null);
+  h.edit(kept, { content: "retained" });
+  const replayed = await h.runTurn([], "new reply");
+  assert.deepEqual(replayed.map(m => m.role), ["compactionSummary", "user"]);
+  assert.match(seen, /retained[^]*MEM_A/);
+  assert.match(replayed[1].content, /filtered question/);
+  h.edit(kept, { content: "revised retained" });
+  replays = false;
+  const portable = JSON.stringify(await h.emitContext());
+  assert.match(portable, /portable[^]*revised retained[^]*MEM_A[^]*filtered question[^]*new reply/);
+  assert.doesNotMatch(portable, /RAW_A/);
+  assert.equal(h.aborts, 0);
+
+  replays = true;
+  assert.deepEqual((await compactAt(h, question.id)).result, { cancel: true });
+  assert.deepEqual(await h.emitContext(), []);
+  assert.equal(h.aborts, 1);
+});
+
+for (const phase of ["context", "context_with_system"]) {
+  test(`a ${phase} filter cannot silently edit a fixed provider snapshot`, async (t) => {
+    const h = createHarness();
+    const edit = ({ messages }) => {
+      const prior = messages.find(m => m.role === "user" && Array.isArray(m.content));
+      if (prior) prior.content[0].text = "revised";
+    };
+    if (phase === "context_with_system") h.api.on(phase, edit);
+    createPiExtension({ compaction: "host", hostReplaysKept: () => true })(h.api);
+    if (phase === "context") h.api.on(phase, edit);
+    t.after(() => h.emit("session_shutdown"));
+    await h.emit("session_start");
+    const kept = await h.recordMessageEnd(user([{ type: "text", text: "original" }]));
+    const compactionEntry = h.appendCompaction({ summary: "summary", firstKeptEntryId: kept.id, tokensBefore: 100 });
+    await h.emit("session_compact", { compactionEntry });
+    await h.recordMessageEnd(user("next"));
+    assert.deepEqual(await h.emitContext(), []);
+    assert.equal(h.aborts, 1);
+  });
+}
+
+test("native replay fixes only the old prefix for earlier filters, including a copy in the tail", async (t) => {
+  const h = createHarness();
+  let filter = messages => messages;
+  h.api.on("context", ({ messages }) => ({ messages: filter(messages) }));
+  createPiExtension({ compaction: "host", hostReplaysKept: () => true })(h.api);
+  t.after(() => h.emit("session_shutdown"));
+  await h.emit("session_start");
+  const kept = await h.recordMessageEnd(user("kept"));
+  await closedNode(h, "A");
+  const compactionEntry = h.appendCompaction({ summary: "summary", firstKeptEntryId: kept.id, tokensBefore: 100 });
+  await h.emit("session_compact", { compactionEntry });
+  await h.recordMessageEnd(user("tail"));
+  filter = messages => [...messages.slice(0, -1), { ...messages.at(-1), content: "new tail" }, messages[1]];
+  const sent = await h.runTurn([], "reply");
+  assert.deepEqual(sent.map(m => m.role), ["compactionSummary", "user", "user"]);
+  assert.match(sent[1].content, /new tail/);
+  assert.equal(sent[2].content, "kept");
+  assert.equal(h.aborts, 0);
+  filter = messages => messages.filter((_, i) => i !== 1);
+  assert.deepEqual(await h.emitContext(), []);
+  assert.equal(h.aborts, 1);
+  assert.match(h.notifications.at(-1)[0], /Native replay/);
+});
+
+test("replay of a legacy checkpoint without entry IDs keeps system messages and strips only Pi's original window", async (t) => {
+  const h = createHarness();
+  const system = { role: "system", content: "prompt", timestamp: 0 };
+  h.api.on("context_with_system", ({ messages }) => ({ messages: [system, ...messages] }));
+  createPiExtension({ compaction: "host", hostReplaysKept: () => true })(h.api);
+  t.after(() => h.emit("session_shutdown"));
+  await h.emit("session_start");
+  const kept = await h.recordMessageEnd(user("old"));
+  const compactionEntry = h.appendCompaction({ summary: "summary", firstKeptEntryId: kept.id, tokensBefore: 100 });
+  await h.emit("session_compact", { compactionEntry });
+  delete h.branch.findLast(e => e.customType === "spine.compact.v1").data.replacementEntryIds;
+  await h.emit("session_start", { reason: "resume" });
+  await h.recordMessageEnd(user("new"));
+  const sent = await h.emitContext();
+  assert.deepEqual(sent.map(m => m.role), ["system", "compactionSummary", "user"]);
+  assert.deepEqual(sent[0], system);
+  assert.match(sent[2].content, /new/);
+  assertUnfolded(h, sent, /entry IDs/);
 });
 
 test("a compactor that cancels, fails or is aborted leaves the context as it was", async () => {
