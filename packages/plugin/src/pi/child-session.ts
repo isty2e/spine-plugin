@@ -1,21 +1,16 @@
-import { randomUUID } from "node:crypto";
-import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 
 import {
   CURRENT_SESSION_VERSION,
   SessionManager,
-  sessionEntryToContextMessages,
+  type FileEntry,
   type SessionEntry,
+  type SessionHeader,
 } from "@earendil-works/pi-coding-agent";
-
-import { childState, type ChildLogItem } from "@spinejit/spine-sdk/host";
-
-import { planPiBranch } from "./branch.js";
-import type { PiCompactionOwnership } from "./protocol.js";
-import { isPiHostSystemMessage, sourceObservation, type PiAgentMessage } from "./messages.js";
-import type { SpawnAcceptedDetails } from "./spawn-view.js";
 
 export interface ChildSessionScope {
   /** The parent Pi session id; birth ids are unique only within it. */
@@ -33,189 +28,245 @@ export interface ChildBirthRef {
   producer: readonly number[];
 }
 
-/** A child's session file for one attempt, named by its birth. */
-export function childSessionPath(
-  scope: ChildSessionScope,
-  birth: ChildBirthRef,
-  attempt = 0,
-): string {
-  const stem = childSessionStem(birth);
-  return join(childSessionDir(scope), attempt === 0 ? `${stem}.jsonl` : `${stem}.attempt-${attempt}.jsonl`);
+export interface ChildOwner {
+  scope: ChildSessionScope;
+  birth: ChildBirthRef;
+  attempt: number;
 }
 
-function childSessionStem(birth: ChildBirthRef): string {
-  return `${safeSegment(birth.origin)}.${birth.producer.join(".")}`;
+function digest(parts: readonly unknown[]): string {
+  return createHash("sha256").update(JSON.stringify(parts)).digest("hex");
 }
 
-function childSessionDir(scope: ChildSessionScope): string {
+function childSessionDir(scope: ChildSessionScope, legacy = false): string {
   const root = scope.parentSessionFile === undefined
     ? join(tmpdir(), "pi-spine-spawn")
     : join(dirname(scope.parentSessionFile), "spine-spawn");
-  return join(root, safeSegment(scope.parentSessionId));
+  return join(root, legacy ? safeSegment(scope.parentSessionId)
+    : `v2-${digest([scope.parentSessionId, scope.parentSessionFile])}`);
 }
 
-/** The newest attempt's session file of a child, or null when none was saved. */
+function stem(birth: ChildBirthRef, legacy = false): string {
+  return legacy ? `${safeSegment(birth.origin)}.${birth.producer.join(".")}` : digest([birth.origin, birth.producer]);
+}
+
+const LEGACY_LIMIT = 64;
+function safeSegment(value: string): string {
+  const trimmed = value.replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^[._-]+|[._-]+$/g, "");
+  return (trimmed.length === 0 ? "call" : trimmed).slice(0, LEGACY_LIMIT);
+}
+
+function attemptPath(scope: ChildSessionScope, birth: ChildBirthRef, attempt: number, legacy: boolean): string {
+  const suffix = attempt === 0 ? "" : `.attempt-${attempt}`;
+  return join(childSessionDir(scope, legacy), `${stem(birth, legacy)}${suffix}.jsonl`);
+}
+
+export function childSessionPath(scope: ChildSessionScope, birth: ChildBirthRef, attempt = 0): string {
+  return attemptPath(scope, birth, attempt, false);
+}
+
+export interface ChildAttempt {
+  path: string;
+  attempt: number;
+}
+
+interface ChildWriter {
+  owner?: ChildSessionScope;
+  done: AbortSignal;
+  target?: ChildAttempt;
+}
+
+// Reload can replace the entire module while an aborted pi.exec is still
+// writing. Share only in-flight writes across extension instances in this VM.
+const writerKey = Symbol.for("@spinejit/pi-spinejit/child-writers/v1");
+const writers = (globalThis as typeof globalThis & {
+  [writerKey]?: Map<string, ChildWriter>;
+})[writerKey] ??= new Map<string, ChildWriter>();
+
+export async function withChildWriter<T>(
+  scope: ChildSessionScope,
+  birth: ChildBirthRef,
+  attempt: number,
+  write: () => Promise<T>,
+): Promise<T> {
+  const key = childSessionPath(scope, birth);
+  if (writers.has(key)) throw new Error("Pi Spawn child session already has a writer");
+  const done = new AbortController();
+  const target = { path: childSessionPath(scope, birth, attempt), attempt };
+  writers.set(key, { owner: scope, done: done.signal, target });
+  try {
+    return await write();
+  } finally {
+    writers.delete(key);
+    done.abort();
+  }
+}
+
+/** Drain this parent's writers, including an older extension's writes across reload. */
+export async function waitForChildWriters(scope: ChildSessionScope): Promise<void> {
+  const pending = [...writers].filter(([path, { owner }]) => owner === undefined
+    ? dirname(path) === childSessionDir(scope, true)
+    : owner.parentSessionId === scope.parentSessionId && owner.parentSessionFile === scope.parentSessionFile);
+  await Promise.all(pending.map(([, writer]) => once(writer.done, "abort")));
+}
+
+async function scan(dir: string) {
+  const attempts = new Map<string, ChildAttempt>();
+  let names: string[];
+  try {
+    names = await readdir(dir);
+  } catch (cause) {
+    // The directory is made with the first child session of this parent.
+    if ((cause as NodeJS.ErrnoException).code === "ENOENT") return attempts;
+    throw cause;
+  }
+  for (const name of names) {
+    const match = /^(.+?)(?:\.attempt-(\d+))?\.jsonl$/.exec(name);
+    if (!match) continue;
+    const stem = match[1]!;
+    const attempt = Number(match[2] ?? 0);
+    if (attempt > (attempts.get(stem)?.attempt ?? -1)) {
+      attempts.set(stem, { path: join(dir, name), attempt });
+    }
+  }
+  return attempts;
+}
+
+/** Share discovery across births, but never wait on unrelated writers. */
+export async function childSessionAttempts(scope: ChildSessionScope) {
+  const [current, legacy] = await Promise.all([scan(childSessionDir(scope)), scan(childSessionDir(scope, true))]);
+  return { current, legacy };
+}
+
 export async function latestChildSession(
   scope: ChildSessionScope,
   birth: ChildBirthRef,
-): Promise<{ path: string; attempt: number } | null> {
-  const stem = childSessionStem(birth).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const pattern = new RegExp(`^${stem}(?:\\.attempt-(\\d+))?\\.jsonl$`);
-  let names: string[];
-  try {
-    names = await readdir(childSessionDir(scope));
-  } catch (cause) {
-    // The directory is made with the first child session of this parent.
-    if ((cause as NodeJS.ErrnoException).code === "ENOENT") return null;
-    throw cause;
+  attempts = childSessionAttempts(scope),
+  signal?: AbortSignal,
+): Promise<ChildAttempt | null> {
+  const oldDir = childSessionDir(scope, true);
+  const writer = writers.get(childSessionPath(scope, birth)) ?? writers.get(attemptPath(scope, birth, 0, true));
+  const { current, legacy } = await attempts;
+  const latest = current.get(stem(birth));
+  if (writer) {
+    if (!writer.done.aborted) await once(writer.done, "abort", { signal });
+    // A write can fail after creating the retry file. Check disk, not its return value.
+    if (!writer.target) return latest ?? (await scan(oldDir)).get(stem(birth, true)) ?? null;
+    if (!latest || latest.attempt < writer.target.attempt) {
+      try {
+        await stat(writer.target.path);
+        return writer.target;
+      } catch (cause) {
+        if ((cause as NodeJS.ErrnoException).code !== "ENOENT") throw cause;
+      }
+    }
   }
-  return names
-    .map((name) => ({ name, match: pattern.exec(name) }))
-    .filter((item) => item.match !== null)
-    .map((item) => ({ path: join(childSessionDir(scope), item.name), attempt: Number(item.match![1] ?? 0) }))
-    .sort((left, right) => left.attempt - right.attempt)
-    .at(-1) ?? null;
+  return latest ?? legacy.get(stem(birth, true)) ?? null;
 }
 
-/**
- * Where a child stands, read from its session file by the Spawn end rule over
- * what the child itself wrote: its active branch past the birth prefix, whose
- * length the header records.
- */
-export function readChildState(path: string): ReturnType<typeof childState> {
-  const session = SessionManager.open(path);
-  const { inheritedEntryCount } = session.getHeader() as unknown as { inheritedEntryCount: number };
-  return childState(session.getBranch().slice(inheritedEntryCount).flatMap((entry) =>
-    // System messages and summaries are the host's bookkeeping, not the child's conversation.
-    sessionEntryToContextMessages(entry).filter((message) =>
-      !isPiHostSystemMessage(message) && message.role !== "compactionSummary" && message.role !== "branchSummary")
-      .map((message) => childLogItem(message as PiAgentMessage))));
-}
-
-function childLogItem(message: PiAgentMessage): ChildLogItem {
-  if (message.role === "assistant" && message.stopReason === "error") {
-    // Pi's AssistantMessage leaves errorMessage optional.
-    return { type: "error", message: (message.errorMessage as string | undefined) ?? "the model request ended with stopReason error" };
-  }
-  if (message.role === "toolResult" && message.toolName === "spine_spawn" && !message.isError) {
-    return { type: "spawn", births: (message.details as SpawnAcceptedDetails).tasks.length };
-  }
-  const { character } = sourceObservation(message, 0);
-  if (character.type === "arrival") return { type: "arrival" };
-  if (character.type === "message" && character.role === "reply") return { type: "reply", text: character.content };
-  return { type: "other" };
-}
-
-export async function writeChildPrefixSession(options: {
-  cwd: string;
-  destPath: string;
-  entries: readonly unknown[];
+interface ChildHeader extends SessionHeader {
+  inheritedEntryCount: number;
   birth: readonly number[];
-  parentSession?: string;
+  spawn?: { parentId: string; origin: string; attempt: number; inheritedLeaf: string | null };
+}
+
+/** Snapshot the sampling prefix once. All siblings and retries inherit exactly these bytes. */
+export function childPrefix(entries: readonly SessionEntry[]) {
+  return {
+    leaf: entries.at(-1)?.id ?? null,
+    count: entries.length,
+    body: entries.map(entry => JSON.stringify(entry) + "\n").join(""),
+  };
+}
+
+export type ChildPrefix = ReturnType<typeof childPrefix>;
+
+export async function writeChildPrefixSession(options: ChildOwner & {
+  id?: string;
+  cwd: string;
+  prefix: ChildPrefix;
 }): Promise<string> {
-  await mkdir(dirname(options.destPath), { recursive: true });
-  const id = randomUUID();
-  const header: Record<string, unknown> = {
+  const { scope, birth, attempt, prefix } = options;
+  const path = childSessionPath(scope, birth, attempt);
+  await mkdir(dirname(path), { recursive: true });
+  const header: ChildHeader = {
     type: "session",
     version: CURRENT_SESSION_VERSION,
-    id,
+    id: options.id ?? randomUUID(),
     timestamp: new Date().toISOString(),
     cwd: options.cwd,
-    // Where the child's own entries begin: readChildState reads past it.
-    inheritedEntryCount: options.entries.length,
-    // The Spawn birth this child runs: it starts in the node its parent spawned it in.
-    birth: options.birth,
+    ...(scope.parentSessionFile === undefined ? {} : { parentSession: scope.parentSessionFile }),
+    inheritedEntryCount: prefix.count,
+    birth: birth.producer,
+    spawn: { parentId: scope.parentSessionId, origin: birth.origin, attempt, inheritedLeaf: prefix.leaf },
   };
-  if (options.parentSession !== undefined) {
-    header.parentSession = options.parentSession;
-  }
-  const lines = [JSON.stringify(header)];
-  for (const entry of options.entries) {
-    lines.push(JSON.stringify(entry));
-  }
-  await writeFile(options.destPath, `${lines.join("\n")}\n`);
-  return id;
+  await writeFile(path, JSON.stringify(header) + "\n" + prefix.body, { flag: "wx" });
+  return header.id;
 }
 
-export async function readChildSessionIdentity(destPath: string): Promise<string> {
-  const firstLine = (await readFile(destPath, "utf8")).split("\n", 1)[0]?.trim();
-  if (firstLine === undefined || firstLine.length === 0) {
-    throw new Error(`Pi Spawn child session is empty: ${destPath}`);
+function verifyOwner(path: string, header: ChildHeader, { scope, birth, attempt }: ChildOwner): void {
+  const saved = header.spawn;
+  const current = path === childSessionPath(scope, birth, attempt);
+  const matches = current
+    ? saved?.parentId === scope.parentSessionId && saved.origin === birth.origin && saved.attempt === attempt
+    : saved === undefined && path === attemptPath(scope, birth, attempt, true) &&
+      [scope.parentSessionId, birth.origin].every(id => id.length < LEGACY_LIMIT && safeSegment(id) === id);
+  if (!matches || header.parentSession !== scope.parentSessionFile ||
+      JSON.stringify(header.birth) !== JSON.stringify(birth.producer)) {
+    throw new Error("Pi Spawn session does not belong to this birth");
   }
-  let header: unknown;
-  try {
-    header = JSON.parse(firstLine);
-  } catch (cause) {
-    throw new Error(`Pi Spawn child session header is invalid: ${destPath}`, { cause });
-  }
-  const record = header !== null && typeof header === "object"
-    ? header as Record<string, unknown>
-    : null;
-  if (
-    record === null ||
-    record.type !== "session" ||
-    typeof record.id !== "string" ||
-    record.id.trim().length === 0
-  ) {
-    throw new Error(`Pi Spawn child session header is missing identity: ${destPath}`);
-  }
-  return record.id;
 }
 
-export async function inspectChildSession(options: {
-  cwd: string;
-  destPath: string;
-  expectedId: string;
-  assignment: string;
-  compactionMode?: PiCompactionOwnership;
-}): Promise<{ id: string; assignmentPresent: boolean }> {
-  const id = await readChildSessionIdentity(options.destPath);
-  if (id !== options.expectedId) {
-    throw new Error(`Pi Spawn child session identity changed: ${options.destPath}`);
+/** Visit attributable entries as Pi appended them. A later broken line invalidates the end,
+ * but doesn't undo work already recorded in this execution. Never open the file for writing. */
+export async function readChildSession(
+  path: string,
+  expected: (ChildOwner & { id?: string }) | undefined,
+  onChildEntry: (entry: SessionEntry, position: number) => void,
+) {
+  const lines = (await readFile(path, "utf8")).split("\n").filter(line => line.trim());
+  const header = lines[0] ? JSON.parse(lines[0]) as ChildHeader : undefined;
+  if (header?.type !== "session" || typeof header.id !== "string" || !header.id.trim()) {
+    throw new Error("Pi Spawn child session is missing its identity");
   }
-  const session = SessionManager.open(options.destPath, undefined, options.cwd);
-  const header = session.getHeader();
-  if (header === null || header.id !== options.expectedId) {
-    throw new Error(`Pi Spawn child session header is inconsistent: ${options.destPath}`);
+  if (expected?.id !== undefined && header.id !== expected.id) throw new Error("Pi Spawn child session identity changed");
+  if (expected) verifyOwner(path, header, expected);
+  const inherited = header.inheritedEntryCount;
+  if (!Number.isSafeInteger(inherited) || inherited < 0 || inherited >= lines.length) {
+    throw new Error("Pi Spawn child session has an invalid inherited prefix");
   }
-  const branch = session.getBranch();
-  try {
-    planPiBranch(session.getSessionId(), branch, options.compactionMode);
-  } catch (cause) {
-    throw new Error(
-      `Pi Spawn child session cannot continue after Spine recovery validation: ${
-        cause instanceof Error ? cause.message : String(cause)
-      }`,
-      { cause },
-    );
+
+  const records: FileEntry[] = [header];
+  // Null marks entries outside the child's own history, including the inherited prefix.
+  const childPositions = new Map<string, number | null>();
+  function readEntry(i: number) {
+    const entry = JSON.parse(lines[i]!) as FileEntry;
+    if (entry.type === "session" || typeof entry.type !== "string" || typeof entry.id !== "string" ||
+        !entry.id || childPositions.has(entry.id) || (entry.parentId !== null && !childPositions.has(entry.parentId))) {
+      throw new Error("Invalid Pi Spawn child session ancestry");
+    }
+    records.push(entry);
+    return entry;
   }
-  const assignmentPresent = branch.some((entry) =>
-    sessionEntryContainsText(entry, options.assignment),
-  );
-  return { id, assignmentPresent };
-}
 
-export function buildChildContinuation(guidance?: string, fallbackAssignment?: string): string {
-  const fallback = fallbackAssignment === undefined
-    ? ""
-    : `\n\nThe original assignment was not present in the active session context. Use the following only to restore task context; inspect the existing state first and do not repeat work that is already complete.\n\nAssignment context:\n${fallbackAssignment}`;
-  const note = guidance === undefined ? "" : `\n\nUser guidance:\n${guidance}`;
-  return `The previous execution attempt did not complete the assigned work. Continue the same active branch from the existing session history. Inspect the current state, finish the assignment, and end with a final reply that holds the complete terminal memory. Do not start a new branch or repeat work that is already complete.${fallback}${note}`;
-}
+  let leaf: string | null = null;
+  for (let i = 1; i <= inherited; i++) {
+    const entry = readEntry(i);
+    if (entry.parentId !== leaf) throw new Error("Pi Spawn inherited prefix is not a chain");
+    leaf = entry.id;
+    childPositions.set(entry.id, null);
+  }
+  if (header.spawn && header.spawn.inheritedLeaf !== leaf) throw new Error("Pi Spawn inherited prefix changed");
 
-function sessionEntryContainsText(entry: SessionEntry, text: string): boolean {
-  if (entry.type !== "message" || entry.message.role !== "user") return false;
-  const content = entry.message.content;
-  if (typeof content === "string") return content.includes(text);
-  if (!Array.isArray(content)) return false;
-  return content.some((item) =>
-    typeof item === "object" && item !== null &&
-    "type" in item && item.type === "text" &&
-    "text" in item && typeof item.text === "string" && item.text.includes(text),
-  );
-}
-
-function safeSegment(value: string): string {
-  const trimmed = value.replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^[._-]+|[._-]+$/g, "");
-  return (trimmed.length === 0 ? "call" : trimmed).slice(0, 64);
+  for (let i = inherited + 1; i < lines.length; i++) {
+    const entry = readEntry(i);
+    const ours = entry.parentId === leaf || (entry.parentId !== null && childPositions.get(entry.parentId) != null);
+    childPositions.set(entry.id, ours ? i : null);
+    if (ours) onChildEntry(entry, i);
+  }
+  if (records.length > inherited + 1 && childPositions.get(records.at(-1)!.id) == null) {
+    throw new Error("Pi Spawn child left its inherited prefix");
+  }
+  const branch = SessionManager.inMemory(header.cwd, undefined, records).getBranch();
+  return { id: header.id, inherited, branch, recordCount: records.length, childPositions };
 }

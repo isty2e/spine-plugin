@@ -25,7 +25,7 @@ function fixture() {
   };
   const ctx = {
     cwd: "/isolated/mode-test", mode: "tui", hasUI: true, isIdle: () => true,
-    sessionManager: { getSessionId: () => id, getBranch: () => [] },
+    sessionManager: { getSessionId: () => id, getSessionFile: () => undefined, getBranch: () => [], getEntries: () => [] },
     ui: { notify() { throw new Error("unexpected SDK notification"); }, setWidget(...args) { widgets.push(args); } },
     abort() { aborts++; },
   };
