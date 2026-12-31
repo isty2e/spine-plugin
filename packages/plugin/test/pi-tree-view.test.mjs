@@ -49,6 +49,7 @@ const view = (text) => ({ render: () => [text], invalidate() {} });
 
 test("one stable widget retains live updates while a detached browse snapshot is displayed", () => {
   const f = fixture();
+  f.display.visible = true;
   f.display.publish(f.ctx, 1, projection());
   const widget = f.component;
   const connection = f.offer();
@@ -66,8 +67,35 @@ test("one stable widget retains live updates while a detached browse snapshot is
   assert.match(widget.render(80).join("\n"), /latest/);
 });
 
+test("browsing a hidden tree temporarily shows the browser and keeps the latest projection", () => {
+  const f = fixture();
+  f.display.publish(f.ctx, 1, projection());
+  assert.deepEqual(f.component.render(80), []);
+  const lease = f.offer().attach(view("browsing"), () => {});
+  f.display.publish(f.ctx, 1, projection("updated"));
+  assert.deepEqual(f.component.render(80), ["browsing"]);
+  lease.release();
+  assert.deepEqual(f.component.render(80), []);
+  f.display.visible = true;
+  assert.match(f.component.render(80).join("\n"), /updated/);
+
+  f.display.visible = false;
+  const redraws = f.redraws;
+  f.display.publish(f.ctx, 1, projection("hidden update"));
+  assert.equal(f.redraws, redraws);
+  f.display.visible = true;
+  assert.match(f.component.render(80).join("\n"), /hidden update/);
+  const shown = f.redraws;
+  f.display.publish(f.ctx, 1, projection("hidden update"));
+  assert.equal(f.redraws, shown);
+  f.display.publish(f.ctx, 1, projection("updated"));
+  assert.ok(f.redraws > shown);
+  assert.match(f.component.render(80).join("\n"), /updated/);
+});
+
 test("snapshot sees memory changes even when the default tree drawing signature is unchanged", () => {
   const f = fixture();
+  f.display.visible = true;
   f.display.publish(f.ctx, 1, projection());
   const memory = [{ Summary: { owner_node: [1, 1], source: { start: 1, end: 2 }, body: "updated memory" } }];
   f.display.publish(f.ctx, 1, projection("first", memory));
@@ -96,6 +124,7 @@ test("leases are exclusive, stale connections cannot attach, stale release canno
 test("render, invalidate and end callback failures remain in the display boundary", () => {
   for (const method of ["render", "invalidate"]) {
     const f = fixture();
+    f.display.visible = true;
     f.display.publish(f.ctx, 1, projection());
     const reasons = [];
     const bad = view("bad");

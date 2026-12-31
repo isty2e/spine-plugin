@@ -28,7 +28,7 @@ type DisplaySession = {
   sessionId: string;
   generation: number;
   projection: SpineProjection;
-  signature: string;
+  signature: string | null;
   contribution: Contribution | null;
   requestRender: () => void;
 };
@@ -36,17 +36,40 @@ type DisplaySession = {
 /** Owns one Pi widget. All callbacks into optional views stop at this UI boundary. */
 export class SpineTreeDisplay {
   private current: DisplaySession | null = null;
+  private showLiveTree = false;
+
+  get visible(): boolean {
+    return this.showLiveTree;
+  }
+
+  set visible(visible: boolean) {
+    if (this.showLiveTree === visible) return;
+    this.showLiveTree = visible;
+    const current = this.current;
+    if (current === null) return;
+    try {
+      current.signature = this.signature(current.projection);
+      this.redraw(current);
+    } catch (error) {
+      this.report(current.ctx, error);
+    }
+  }
+
+  private signature(projection: SpineProjection): string | null {
+    return this.visible ? displayTreeSignature(projection) : null;
+  }
 
   publish(ctx: ExtensionContext, generation: number, projection: SpineProjection): void {
     if (ctx.mode !== "tui") return;
     try {
       const sessionId = ctx.sessionManager.getSessionId();
+      const signature = this.signature(projection);
       let current = this.current;
       if (current === null || current.generation !== generation || current.sessionId !== sessionId) {
         this.reset();
         current = {
           ctx, sessionId, generation, projection,
-          signature: displayTreeSignature(projection),
+          signature,
           contribution: null,
           requestRender() {},
         };
@@ -70,7 +93,6 @@ export class SpineTreeDisplay {
       }
       // Always retain the newest projection, including memory-only changes.
       current.projection = projection;
-      const signature = displayTreeSignature(projection);
       if (signature !== current.signature) {
         current.signature = signature;
         if (current.contribution === null) this.redraw(current);
@@ -149,6 +171,7 @@ export class SpineTreeDisplay {
         this.end(current, "render-error");
       }
     }
+    if (!this.visible) return [];
     try {
       return prettySpineTreeHasTasks(current.projection)
         ? clampLines([...formatThemedPrettySpineTree(current.projection, theme, { compactedHint: COMPACTED_HINT }), ""]
